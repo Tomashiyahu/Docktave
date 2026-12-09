@@ -20,7 +20,7 @@ import ServiceManagement
 
 let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
 // The app itself runs in English, so ask the *system* language for the Dock's direction.
-let systemIsRTL: Bool = Locale.characterDirection(forLanguage: Locale.preferredLanguages.first ?? "en") == .rightToLeft
+let systemIsRTL: Bool = Locale.Language(identifier: Locale.preferredLanguages.first ?? "en").characterDirection == .rightToLeft
 let noAudioObject = AudioObjectID(kAudioObjectUnknown)
 
 // MARK: - Tuning values
@@ -5470,14 +5470,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(login)
         // Updates: one row that is both the button and its answer (the menu stays open while it checks).
         // A quiet check also runs by itself; when it has found one, the row says Update Now, in bold.
-        let row = MenuRow(title: "")
-        row.chevron = false
-        row.onClick = { [weak self] in self?.updateRowClicked() }
-        updateRow = row
+        let upRow = MenuRow(title: "")
+        upRow.chevron = false
+        upRow.onClick = { [weak self] in self?.updateRowClicked() }
+        updateRow = upRow
         if updateState != .checking && updateState != .downloading { updateState = available != nil ? .available : .idle }
         showUpdateState()
         let update = NSMenuItem()
-        update.view = row
+        update.view = upRow
         menu.addItem(update)
         menu.addItem(.separator())
         let quit = NSMenuItem(title: "Quit Docktave", action: #selector(quitApp), keyEquivalent: "q")
