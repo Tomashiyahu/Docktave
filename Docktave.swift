@@ -2529,7 +2529,11 @@ class IconsView: NSView {
         }
         for t in tiles {
             let cell = cellRect(t)
-            if t.isSeparator { continue }          // no divider line while Docktave plays (only its space)
+            if t.isSeparator {
+                NSColor.white.withAlphaComponent(0.28 * t.appear * iconAlpha).setFill()
+                NSRect(x: cell.midX - 0.5, y: cell.minY + 8.6, width: 1, height: cell.height - 26.7).fill()
+                continue
+            }
             let r = iconRect(t)
             if let icon = t.icon, t.appear > 0.01 {
                 if t.glow > 0.01 {
@@ -4452,19 +4456,29 @@ final class ReplicaController {
         return tiles.first { !$0.isSeparator && !$0.leaving && p.x >= $0.x && p.x < $0.x + $0.width }
     }
 
+    /// On a divider (a separator), with a little room around it.
+    private func onDivider(_ p: NSPoint) -> Bool {
+        let band = NSRect(x: glassRect.minX, y: glassRect.minY - slide, width: glassRect.width, height: glassRect.height)
+        guard band.contains(p) else { return false }
+        return tiles.contains { $0.isSeparator && !$0.leaving && p.x >= $0.x - 4 && p.x < $0.x + $0.width + 4 }
+    }
+
     /// Accept the mouse only over the Dock and the icons; let it through everywhere else.
     private func trackPointer() {
         guard let w = window, let scr = screen else { return }
         // The replica takes the pointer over the Dock in every phase, so the real Dock underneath never
         // sees it (that is what showed a second, real name label). Clicks still count only while active.
         if icons.hovered != nil { icons.hovered = nil }         // labels are drawn by the label view
-        if passThrough {
-            if labels.hovered != nil { labels.hovered = nil }   // names come from the real Dock
-            if !w.ignoresMouseEvents { w.ignoresMouseEvents = true }
-            return
-        }
         let m = NSEvent.mouseLocation
         let p = NSPoint(x: m.x - scr.frame.minX, y: m.y - scr.frame.minY)
+        if passThrough {
+            if labels.hovered != nil { labels.hovered = nil }   // names come from the real Dock
+            // The real Dock takes the mouse, except on its divider: that one is shown but can't be dragged
+            // (a Dock resized while dancing would not line up). The replica takes those clicks and ignores them.
+            let ignore = !onDivider(p)
+            if w.ignoresMouseEvents != ignore { w.ignoresMouseEvents = ignore }
+            return
+        }
         let over = tile(at: p)
         // Our own name label, only while the real Dock is out of sight (so there is never a second one).
         var label = (worksAsDock && !realDockShowing) ? over : nil
