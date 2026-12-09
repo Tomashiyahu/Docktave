@@ -63,22 +63,46 @@ enum Geometry {
     static var glassHeight: CGFloat?                  // nil = the cell height
     static var glassRadius: CGFloat = Metrics.glassRadius
 
+    /// The measurements as taken, and the Dock cell height they were taken at ("cell").
+    private static var raw: [String: Double] = [:]
+    private static var fittedCell: CGFloat = 0
+
     static func load() {
-        guard let d = UserDefaults.standard.dictionary(forKey: key) as? [String: Double] else { return }
-        measured = true
-        if let v = d["iconSize"] { iconSize = CGFloat(v) }
-        if let v = d["iconTop"] { iconTop = CGFloat(v) }
-        if let v = d["iconDX"] { iconDX = CGFloat(v) }
-        if let v = d["glassLeft"] { glassLeft = CGFloat(v) }
-        if let v = d["glassRight"] { glassRight = CGFloat(v) }
-        if let v = d["glassBelow"] { glassBelow = CGFloat(v) }
-        if let v = d["glassHeight"] { glassHeight = CGFloat(v) }
-        if let v = d["glassRadius"] { glassRadius = CGFloat(v) }
+        raw = (UserDefaults.standard.dictionary(forKey: key) as? [String: Double]) ?? [:]
+        fittedCell = 0
+        apply(scale: 1)
+        measured = !raw.isEmpty && raw["cell"] != nil
+    }
+
+    /// The Dock's size can change (System Settings, or more apps making it shrink to fit): every
+    /// measurement belongs to one cell height. For another one they are scaled to it as a good first
+    /// guess, and `measured` is false, so the next start measures again before showing.
+    static func fit(cell: CGFloat) {
+        guard cell > 1, abs(cell - fittedCell) > 0.25 else { return }
+        fittedCell = cell
+        guard let at = raw["cell"], at > 1 else { apply(scale: 1); measured = false; return }
+        let r = cell / CGFloat(at)
+        apply(scale: r)
+        measured = abs(r - 1) < 0.01
+    }
+
+    private static func apply(scale r: CGFloat) {
+        func v(_ k: String) -> CGFloat? { raw[k].map { CGFloat($0) * r } }
+        iconSize = v("iconSize")
+        iconTop = v("iconTop") ?? Metrics.iconTopInset * r
+        iconDX = v("iconDX") ?? 0
+        glassLeft = v("glassLeft") ?? 0
+        glassRight = v("glassRight") ?? 0
+        glassBelow = v("glassBelow") ?? Metrics.glassDropY * r
+        glassHeight = v("glassHeight")
+        glassRadius = v("glassRadius") ?? Metrics.glassRadius * r
     }
 
     /// Keep new measurements (merged over the previous ones). They are used from the next load().
     static func store(_ values: [String: Double]) {
         var d = (UserDefaults.standard.dictionary(forKey: key) as? [String: Double]) ?? [:]
+        // measurements at another Dock size are of no use next to these: start over
+        if let c = values["cell"], let old = d["cell"], abs(c - old) > 0.25 { d = [:] }
         for (k, v) in values { d[k] = v }
         UserDefaults.standard.set(d, forKey: key)
     }
@@ -1336,6 +1360,74 @@ final class KeyCatcher {
     }
 }
 
+/// While Docktave's own menu is open, the menu takes every click and scroll for itself (a click anywhere
+/// else would just close it). This tap, running only then, hands the ones over our Dock to the Dock
+/// instead: the menu stays open, and the Dock can be clicked and swiped as usual.
+final class MouseCatcher {
+    /// Is this point (Cocoa screen coordinates) on our Dock?
+    var isOver: ((NSPoint) -> Bool)?
+    var onDown: ((NSPoint) -> Void)?
+    var onUp: ((NSPoint) -> Void)?
+    var onScroll: ((NSEvent) -> Void)?
+    private var tap: CFMachPort?
+    private var source: CFRunLoopSource?
+    private var holding = false
+
+    func start() {
+        guard tap == nil else { return }
+        let types: [CGEventType] = [.leftMouseDown, .leftMouseUp, .leftMouseDragged, .scrollWheel]
+        var mask: CGEventMask = 0
+        for t in types { mask |= CGEventMask(1) << CGEventMask(t.rawValue) }
+        let me = Unmanaged.passUnretained(self).toOpaque()
+        guard let t = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
+                                        eventsOfInterest: mask,
+                                        callback: { _, type, event, info in
+            guard let info = info else { return Unmanaged.passUnretained(event) }
+            return Unmanaged<MouseCatcher>.fromOpaque(info).takeUnretainedValue().handle(type, event)
+        }, userInfo: me) else { return }
+        tap = t
+        source = CFMachPortCreateRunLoopSource(nil, t, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: t, enable: true)
+    }
+
+    func stop() {
+        if let t = tap { CGEvent.tapEnable(tap: t, enable: false); CFMachPortInvalidate(t) }
+        if let s = source { CFRunLoopRemoveSource(CFRunLoopGetMain(), s, .commonModes) }
+        tap = nil
+        source = nil
+        if holding { holding = false; onUp?(NSEvent.mouseLocation) }   // never leave an icon pressed
+    }
+
+    private func handle(_ type: CGEventType, _ event: CGEvent) -> Unmanaged<CGEvent>? {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if let t = tap { CGEvent.tapEnable(tap: t, enable: true) }
+            return Unmanaged.passUnretained(event)
+        }
+        let p = NSEvent.mouseLocation
+        switch type {
+        case .leftMouseDown:
+            guard isOver?(p) == true else { return Unmanaged.passUnretained(event) }
+            holding = true
+            onDown?(p)
+            return nil
+        case .leftMouseDragged:
+            return holding ? nil : Unmanaged.passUnretained(event)
+        case .leftMouseUp:
+            guard holding else { return Unmanaged.passUnretained(event) }
+            holding = false
+            onUp?(p)
+            return nil
+        case .scrollWheel:
+            guard isOver?(p) == true, let e = NSEvent(cgEvent: event) else { return Unmanaged.passUnretained(event) }
+            onScroll?(e)
+            return nil
+        default:
+            return Unmanaged.passUnretained(event)
+        }
+    }
+}
+
 // MARK: - Liquid inside the Dock: a real wave simulation that the music vibrates and the icons splash
 
 protocol SoundCloud: AnyObject {
@@ -2321,7 +2413,9 @@ struct DockLayout {
         guard let data = DockProbe.readItems(), !data.items.isEmpty else { return nil }
         let rects = data.items.compactMap { $0.rect }
         guard !rects.isEmpty else { return nil }
-        let cellH = rects.map { $0.height }.max() ?? 89
+        // the smallest cell: magnification only ever makes the ones under the pointer taller
+        let itemRects = data.items.filter { $0.subrole != "AXSeparatorDockItem" }.compactMap { $0.rect }
+        let cellH = (itemRects.isEmpty ? rects : itemRects).map { $0.height }.min() ?? 89
         let minY = rects.map { $0.minY }.min() ?? H
         let topY: CGFloat = minY < H - 1 ? minY : H - cellH - 10     // hidden Dock: derive from the screen
         let cocoaY = H - topY - cellH
@@ -3015,6 +3109,7 @@ enum Calibrator {
         let rects = data.items.compactMap { $0.rect }
         guard let topY = rects.map({ $0.minY }).min(), topY < H - 1, let list = data.list else { completion(); return }
         let cellsBottom = rects.map { $0.maxY }.max() ?? topY
+        let cellH = data.items.filter { $0.subrole != "AXSeparatorDockItem" }.compactMap { $0.rect }.map { $0.height }.min() ?? 0
         let tile = CGFloat((UserDefaults(suiteName: "com.apple.dock")?.object(forKey: "tilesize") as? NSNumber)?.doubleValue ?? 64)
         let apps = data.items.filter { $0.subrole == "AXApplicationDockItem" && $0.path != nil && $0.rect != nil }
         let every = max(1, apps.count / 8)
@@ -3027,8 +3122,10 @@ enum Calibrator {
         let finish: ([String: Double]) -> Void = { values in
             DispatchQueue.main.async {
                 if !values.isEmpty {
-                    Geometry.store(values)
-                    if apply { Geometry.load() }
+                    var v = values
+                    if cellH > 1 { v["cell"] = Double(cellH) }       // the Dock size these belong to
+                    Geometry.store(v)
+                    if apply { Geometry.load(); Geometry.fit(cell: cellH) }
                 }
                 completion()
             }
@@ -3321,6 +3418,30 @@ final class ReplicaController {
     // Playing on the Dock: the number keys are piano keys while the pointer is on the Dock.
     private let piano = Piano()
     private let keys = KeyCatcher()
+    private let mouse = MouseCatcher()
+
+    /// Docktave's menu opened or closed. While it is open, clicks and swipes on our Dock still reach it.
+    func setMenuOpen(_ open: Bool) {
+        guard open, phase != .off, phase != .preparing, !passThrough else { mouse.stop(); return }
+        mouse.isOver = { [weak self] p in self?.overDock(p) ?? false }
+        mouse.onDown = { [weak self] p in
+            guard let self = self, let w = self.window else { return }
+            self.press(at: w.convertPoint(fromScreen: p))
+        }
+        mouse.onUp = { [weak self] p in
+            guard let self = self, let w = self.window else { return }
+            self.release(at: w.convertPoint(fromScreen: p))
+        }
+        mouse.onScroll = { [weak self] e in self?.scroll(e, onReplica: true) }
+        mouse.start()
+    }
+
+    /// Our Dock (its glass or an icon) under this point, Cocoa screen coordinates.
+    private func overDock(_ p: NSPoint) -> Bool {
+        guard phase != .off, phase != .preparing, !passThrough, let w = window else { return false }
+        let wp = w.convertPoint(fromScreen: p)
+        return tile(at: wp) != nil || glassRect.offsetBy(dx: 0, dy: -slide).insetBy(dx: -12, dy: -4).contains(wp)
+    }
     private var keyNotes = KeyFinder.notes(tonic: 0, minor: false)   // C major pentatonic until the song's key is known
     private var soundingNote: [Int: UInt8] = [:]
     private var keyHits: [(at: Double, key: Int, down: Bool, red: Bool)] = []
@@ -3346,6 +3467,7 @@ final class ReplicaController {
     private var gestureDone = false
     private var gestureOnRealDock = false
     private var gestureOnIcon = false
+    private var restartPending = false          // the Dock changed size: start again once off
     /// The menu-bar icon's place on the screen (Cocoa coordinates): the same two-finger swipe works there too.
     var iconFrame: (() -> NSRect?)?
     private func pointerOnIcon() -> Bool {
@@ -3432,7 +3554,9 @@ final class ReplicaController {
         pointerWatch = nil
         Trace.begin("start")
         guard phase == .off, let scr = NSScreen.screens.first,
-              DockLayout.read(screenHeight: scr.frame.height) != nil else { return }
+              let first = DockLayout.read(screenHeight: scr.frame.height) else { return }
+        // The Dock may have another size than at the last measurement: fit (and measure again if so).
+        Geometry.fit(cell: first.cellH)
         Trace.step("Dock read")
         // A Dock that was just called up by the pointer is still sliding into place. Measure and photograph
         // it only once it has stopped (otherwise the replica sits at the wrong height and the real icons are
@@ -3798,6 +3922,7 @@ final class ReplicaController {
 
     private func teardown() {
         keys.stop()
+        mouse.stop()
         volumeHold = 0
         heldKeys.removeAll()
         stopLoop()
@@ -3831,6 +3956,14 @@ final class ReplicaController {
         labels.hovered = nil
         phase = .off
         onStateChange?()
+        if restartPending {
+            restartPending = false
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self = self, self.phase == .off else { return }
+                self.start()
+                self.onStateChange?()
+            }
+        }
     }
 
     /// From lingering straight back into the dance.
@@ -3959,6 +4092,15 @@ final class ReplicaController {
                         t.icon = DockProbe.trashIcon()
                         t.shadow = t.icon.flatMap { makeShadow(from: $0) }
                     }
+                }
+                // The Dock changed size while dancing: dance out, then come back in at the new size
+                // (measured again), so everything lines up with it.
+                if self.phase == .active, abs(layout.cellH - self.cellH) > 1, !self.restartPending {
+                    Trace.note(String(format: "Dock size changed (%.1f -> %.1f): restarting", Double(self.cellH), Double(layout.cellH)))
+                    self.restartPending = true
+                    self.stop()
+                    self.onStateChange?()
+                    return
                 }
                 self.merge(layout, animated: true)
                 self.realDockShowing = layout.realVisible
@@ -5241,7 +5383,7 @@ enum Updates {
 
 // MARK: - App
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private let menu = NSMenu()
     private let replica = ReplicaController()
@@ -5260,6 +5402,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return r.takeMeter()
         }
         updateIcon()
+        menu.delegate = self
         RealDock.restore()                         // in case Docktave quit while the real Dock was hidden
         Geometry.load()
         replica.onStateChange = { [weak self] in self?.updateIcon() }
@@ -5425,6 +5568,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if alert.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.open(r.page) }
         }
     }
+
+    // The menu is open: our Dock keeps taking clicks and swipes (see MouseCatcher).
+    func menuWillOpen(_ menu: NSMenu) { replica.setMenuOpen(true) }
+    func menuDidClose(_ menu: NSMenu) { replica.setMenuOpen(false) }
 
     @objc private func toggleLogin() {
         do {

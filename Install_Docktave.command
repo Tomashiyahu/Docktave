@@ -7,7 +7,7 @@
 cd "$(dirname "$0")" || exit 1
 BUNDLE_ID="local.dockbeat"
 DEST="/Applications/Docktave.app"
-VERSION="1.52"
+VERSION="1.53"
 SIGN_NAME="DockBeat Local Signing"
 KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
 WORK="$(mktemp -d)"
