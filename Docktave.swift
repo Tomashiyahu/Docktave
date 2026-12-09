@@ -5468,15 +5468,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         login.target = self
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
         menu.addItem(login)
-        // Updates: a quiet check runs by itself; when it has found one, this says so, in bold.
-        let update = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
-        update.target = self
-        if let r = available {
-            update.action = #selector(updateNow)
-            update.attributedTitle = NSAttributedString(string: "Update Now",
-                attributes: [.font: NSFont.boldSystemFont(ofSize: NSFont.menuFont(ofSize: 0).pointSize)])
-            update.toolTip = "Docktave \(r.version) is available"
-        }
+        // Updates: one row that is both the button and its answer (the menu stays open while it checks).
+        // A quiet check also runs by itself; when it has found one, the row says Update Now, in bold.
+        let row = MenuRow(title: "")
+        row.chevron = false
+        row.onClick = { [weak self] in self?.updateRowClicked() }
+        updateRow = row
+        if updateState != .checking && updateState != .downloading { updateState = available != nil ? .available : .idle }
+        showUpdateState()
+        let update = NSMenuItem()
+        update.view = row
         menu.addItem(update)
         menu.addItem(.separator())
         let quit = NSMenuItem(title: "Quit Docktave", action: #selector(quitApp), keyEquivalent: "q")
@@ -5505,7 +5506,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private var available: Updates.Release?
     private var updateTimer: Timer?
-    private var installing = false
 
     /// A quiet check soon after launch, then once a day.
     private func startUpdateChecks() {
@@ -5523,55 +5523,83 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc private func checkForUpdates() {
-        Updates.latest { [weak self] r, problem in
+    private enum UpdateState { case idle, checking, upToDate, available, failed, downloading, installFailed }
+    private var updateState = UpdateState.idle
+    private weak var updateRow: MenuRow?
+
+    /// The row's words for each moment.
+    private func showUpdateState() {
+        guard let row = updateRow else { return }
+        row.bold = false
+        row.enabled = true
+        switch updateState {
+        case .idle: row.title = "Check for Updates…"
+        case .checking: row.title = "Checking for Updates…"; row.enabled = false
+        case .upToDate: row.title = "Docktave is up to date"; row.enabled = false
+        case .available: row.title = "Update Now"; row.bold = true
+            row.toolTip = available.map { "Docktave \($0.version) is available" }
+        case .failed: row.title = "Couldn't Check – Try Again"
+        case .downloading: row.title = "Downloading Update…"; row.enabled = false
+        case .installFailed: row.title = "Update Failed – Open Release Page"
+        }
+    }
+
+    private func updateRowClicked() {
+        switch updateState {
+        case .idle, .failed, .upToDate: checkNow()
+        case .available: if let r = available { install(r) }
+        case .installFailed: if let r = available { NSWorkspace.shared.open(r.page) }; menu.cancelTracking()
+        case .checking, .downloading: break
+        }
+    }
+
+    private func checkNow() {
+        updateState = .checking
+        showUpdateState()
+        let started = CACurrentMediaTime()
+        Updates.latest { [weak self] r, _ in
             guard let self = self else { return }
-            NSApp.activate(ignoringOtherApps: true)
-            let alert = NSAlert()
-            if let r = r, Updates.isNewer(r.version, than: appVersion) {
-                self.available = r
-                self.icon.setBadge(true)
-                alert.messageText = "Docktave \(r.version) is available"
-                alert.informativeText = "You have \(appVersion). Terminal will open to build the new version, then Docktave restarts."
-                alert.addButton(withTitle: "Update Now")
-                alert.addButton(withTitle: "Later")
-                if alert.runModal() == .alertFirstButtonReturn { self.install(r) }
-            } else if r != nil {
-                alert.messageText = "You're up to date"
-                alert.informativeText = "Docktave \(appVersion) is the newest version."
-                alert.runModal()
-            } else {
-                alert.messageText = "Couldn't check for updates"
-                alert.informativeText = problem ?? "Please try again later."
-                alert.runModal()
+            // at least a moment of "Checking…", so the answer reads as an answer
+            let wait = max(0, 0.6 - (CACurrentMediaTime() - started))
+            DispatchQueue.main.asyncAfter(deadline: .now() + wait) {
+                if let r = r {
+                    let newer = Updates.isNewer(r.version, than: appVersion)
+                    self.available = newer ? r : nil
+                    self.icon.setBadge(newer)
+                    self.updateState = newer ? .available : .upToDate
+                } else {
+                    self.updateState = .failed
+                }
+                self.showUpdateState()
             }
         }
     }
 
-    @objc private func updateNow() {
-        guard let r = available else { checkForUpdates(); return }
-        install(r)
-    }
-
     private func install(_ r: Updates.Release) {
-        guard !installing else { return }
-        installing = true
+        guard updateState != .downloading else { return }
+        updateState = .downloading
+        showUpdateState()
         Updates.install(r) { [weak self] problem in
-            self?.installing = false
-            guard let problem = problem else { return }        // the installer is running in Terminal
-            NSApp.activate(ignoringOtherApps: true)
-            let alert = NSAlert()
-            alert.messageText = "The update couldn't be installed"
-            alert.informativeText = problem
-            alert.addButton(withTitle: "Open Release Page")
-            alert.addButton(withTitle: "Cancel")
-            if alert.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.open(r.page) }
+            guard let self = self else { return }
+            if problem == nil {
+                self.updateState = .available                  // Terminal is building it; Docktave restarts
+                self.menu.cancelTracking()
+            } else {
+                self.updateState = .installFailed
+            }
+            self.showUpdateState()
         }
     }
 
     // The menu is open: our Dock keeps taking clicks and swipes (see MouseCatcher).
     func menuWillOpen(_ menu: NSMenu) { replica.setMenuOpen(true) }
-    func menuDidClose(_ menu: NSMenu) { replica.setMenuOpen(false) }
+    func menuDidClose(_ menu: NSMenu) {
+        replica.setMenuOpen(false)
+        // the answer was for this opening of the menu; next time the row offers to check again
+        if updateState == .upToDate || updateState == .failed || updateState == .installFailed {
+            updateState = available != nil ? .available : .idle
+        }
+    }
 
     @objc private func toggleLogin() {
         do {
@@ -5608,7 +5636,11 @@ app.run()
 final class MenuRow: NSView {
     var onClick: (() -> Void)?
     var open = false { didSet { needsDisplay = true } }
-    private let title: String
+    var title: String { didSet { needsDisplay = true } }
+    var bold = false { didSet { needsDisplay = true } }
+    var chevron = true { didSet { needsDisplay = true } }
+    /// false: a status line (grey, not clickable, no highlight)
+    var enabled = true { didSet { needsDisplay = true } }
     private var hot = false { didSet { needsDisplay = true } }
 
     init(title: String) {
@@ -5627,19 +5659,23 @@ final class MenuRow: NSView {
     override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); hot = false }
     override func mouseEntered(with event: NSEvent) { hot = true }
     override func mouseExited(with event: NSEvent) { hot = false }
-    override func mouseUp(with event: NSEvent) { onClick?() }
+    override func mouseUp(with event: NSEvent) { if enabled { onClick?() } }
 
     override func draw(_ dirtyRect: NSRect) {
-        if hot {
+        let lit = hot && enabled
+        if lit {
             NSColor.controlAccentColor.setFill()
             NSBezierPath(roundedRect: bounds.insetBy(dx: 5, dy: 0), xRadius: 6, yRadius: 6).fill()
         }
-        let color: NSColor = hot ? .white : .labelColor
-        let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.menuFont(ofSize: 0), .foregroundColor: color]
+        let color: NSColor = lit ? .white : (enabled ? .labelColor : .secondaryLabelColor)
+        let size = NSFont.menuFont(ofSize: 0).pointSize
+        let font = bold ? NSFont.boldSystemFont(ofSize: size) : NSFont.menuFont(ofSize: 0)
+        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
         let str = title as NSString
         let ts = str.size(withAttributes: attrs)
         // (the menu keeps a column for check marks: "Open at Login" has one)
         str.draw(at: NSPoint(x: 22, y: (bounds.height - ts.height) / 2), withAttributes: attrs)
+        guard chevron else { return }
         let name = open ? "chevron.up" : "chevron.down"
         if let ch = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(pointSize: 10, weight: .semibold).applying(.init(paletteColors: [hot ? .white : .secondaryLabelColor]))) {
