@@ -5547,7 +5547,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func updateRowClicked() {
         switch updateState {
         case .idle, .failed, .upToDate: checkNow()
-        case .available: if let r = available { install(r) }
+        case .available: installLatest()
         case .installFailed: if let r = available { NSWorkspace.shared.open(r.page) }; menu.cancelTracking()
         case .checking, .downloading: break
         }
@@ -5572,6 +5572,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
                 self.showUpdateState()
             }
+        }
+    }
+
+    /// Update Now: ask GitHub again first, so a newer release than the one found earlier (say, a fixed one)
+    /// is the one installed.
+    private func installLatest() {
+        guard updateState != .downloading else { return }
+        updateState = .downloading
+        showUpdateState()
+        Updates.latest { [weak self] r, _ in
+            guard let self = self else { return }
+            if let r = r, Updates.isNewer(r.version, than: appVersion) { self.available = r }
+            guard let target = self.available else { self.updateState = .idle; self.icon.setBadge(false); self.showUpdateState(); return }
+            self.updateState = .idle
+            self.install(target)
         }
     }
 
