@@ -1368,6 +1368,7 @@ final class MouseCatcher {
     var isOver: ((NSPoint) -> Bool)?
     var onDown: ((NSPoint) -> Void)?
     var onUp: ((NSPoint) -> Void)?
+    var onDrag: ((NSPoint) -> Void)?
     var onScroll: ((NSEvent) -> Void)?
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
@@ -1412,7 +1413,9 @@ final class MouseCatcher {
             onDown?(p)
             return nil
         case .leftMouseDragged:
-            return holding ? nil : Unmanaged.passUnretained(event)
+            guard holding else { return Unmanaged.passUnretained(event) }
+            onDrag?(p)
+            return nil
         case .leftMouseUp:
             guard holding else { return Unmanaged.passUnretained(event) }
             holding = false
@@ -2833,6 +2836,7 @@ final class DockRootView: NSView {
     var onRelease: ((NSPoint) -> Void)?
     var onMenu: ((NSPoint) -> Void)?
     var onScroll: ((NSEvent) -> Void)?
+    var onDrag: ((NSPoint) -> Void)?
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { frame.contains(point) ? self : nil }
@@ -2841,6 +2845,7 @@ final class DockRootView: NSView {
         if event.modifierFlags.contains(.control) { onMenu?(event.locationInWindow) } else { onPress?(event.locationInWindow) }
     }
     override func mouseUp(with event: NSEvent) { onRelease?(event.locationInWindow) }
+    override func mouseDragged(with event: NSEvent) { onDrag?(event.locationInWindow) }
     override func rightMouseDown(with event: NSEvent) { onMenu?(event.locationInWindow) }
     override func scrollWheel(with event: NSEvent) { onScroll?(event) }
 }
@@ -2853,6 +2858,36 @@ struct MeterFrame {
     var spec: [CGFloat] = []
     var taps: [CGFloat] = []
     var held: [CGFloat] = []
+}
+
+// MARK: - The Dock's size (dragging the divider, as on the real Dock)
+
+enum DockSize {
+    private typealias GetFn = @convention(c) () -> Float
+    private typealias SetFn = @convention(c) (Float) -> Void
+    private static let handle = UnsafeMutableRawPointer(bitPattern: -2)      // RTLD_DEFAULT
+    static let minTile: CGFloat = 16, maxTile: CGFloat = 128
+
+    /// The icon size setting, in points (16…128).
+    static var tile: CGFloat {
+        if let s = dlsym(handle, "CoreDockGetTileSize") {
+            let v = CGFloat(unsafeBitCast(s, to: GetFn.self)())               // 0…1
+            return minTile + (maxTile - minTile) * max(0, min(1, v))
+        }
+        return CGFloat((UserDefaults(suiteName: "com.apple.dock")?.object(forKey: "tilesize") as? NSNumber)?.doubleValue ?? 64)
+    }
+
+    /// Set it, live (the same call System Settings' slider makes; no Dock restart).
+    static func set(tile t: CGFloat) {
+        let v = Float((max(minTile, min(maxTile, t)) - minTile) / (maxTile - minTile))
+        if let s = dlsym(handle, "CoreDockSetTileSize") {
+            unsafeBitCast(s, to: SetFn.self)(v)
+            return
+        }
+        let src = "tell application \"System Events\" to set dock size of dock preferences to \(v)"
+        var err: NSDictionary?
+        NSAppleScript(source: src)?.executeAndReturnError(&err)
+    }
 }
 
 // MARK: - The real Dock: hide it under the replica, bring it back on exit
@@ -3432,6 +3467,10 @@ final class ReplicaController {
             guard let self = self, let w = self.window else { return }
             self.release(at: w.convertPoint(fromScreen: p))
         }
+        mouse.onDrag = { [weak self] p in
+            guard let self = self, let w = self.window else { return }
+            self.drag(at: w.convertPoint(fromScreen: p))
+        }
         mouse.onScroll = { [weak self] e in self?.scroll(e, onReplica: true) }
         mouse.start()
     }
@@ -3661,6 +3700,7 @@ final class ReplicaController {
         root.wantsLayer = true
         root.onPress = { [weak self] p in self?.press(at: p) }
         root.onRelease = { [weak self] p in self?.release(at: p) }
+        root.onDrag = { [weak self] p in self?.drag(at: p) }
         root.onMenu = { [weak self] p in self?.menu(at: p) }
 
         // Under everything: the picture of what is behind the Dock (hides the real Dock as it moves).
@@ -4093,20 +4133,30 @@ final class ReplicaController {
                         t.shadow = t.icon.flatMap { makeShadow(from: $0) }
                     }
                 }
-                // The Dock changed size while dancing: dance out, then come back in at the new size
-                // (measured again), so everything lines up with it.
-                if self.phase == .active, abs(layout.cellH - self.cellH) > 1, !self.restartPending {
-                    Trace.note(String(format: "Dock size changed (%.1f -> %.1f): restarting", Double(self.cellH), Double(layout.cellH)))
-                    self.restartPending = true
-                    self.stop()
-                    self.onStateChange?()
-                    return
-                }
+                // The Dock changed size (its divider dragged, or System Settings): follow it live.
+                if self.phase != .off, abs(layout.cellH - self.cellH) > 0.5 { self.applyDockSize(layout) }
                 self.merge(layout, animated: true)
                 self.realDockShowing = layout.realVisible
                 self.placeAboveDock()
             }
         }
+    }
+
+    /// A new Dock size, live: the cells keep their bottom where it is (as the real Dock's do) and grow
+    /// upward; the glass, its corners, the icons and the picture behind follow.
+    private func applyDockSize(_ layout: DockLayout) {
+        Geometry.fit(cell: layout.cellH)
+        cellH = layout.cellH
+        let gh = Geometry.glassHeight ?? cellH
+        glassRect.origin.y = cellY - Geometry.glassBelow
+        glassRect.size.height = gh
+        glassTarget.origin.y = glassRect.minY
+        glassTarget.size.height = gh
+        icons.iconSize = Geometry.iconSize ?? DockSize.tile
+        icons.cellH = cellH
+        labels.cellH = cellH
+        glass?.cornerRadius = Geometry.glassRadius
+        backdrop?.layer?.cornerRadius = Geometry.glassRadius + 1
     }
 
     private static func key(for item: DockItem) -> String {
@@ -4484,17 +4534,58 @@ final class ReplicaController {
         }
         if labels.hovered !== label { labels.hovered = label }
         let onGlass = glassRect.offsetBy(dx: 0, dy: -slide).insetBy(dx: 0, dy: -2).contains(p)
-        let ignore = over == nil && !onGlass && pressedTile == nil
+        let ignore = over == nil && !onGlass && pressedTile == nil && resizing == nil
+        // the up-down arrows over the divider, as on the real Dock
+        let onDivider = resizing != nil || (worksAsDock && divider(at: p) != nil)
+        if onDivider { NSCursor.resizeUpDown.set(); resizeCursor = true }
+        else if resizeCursor { NSCursor.arrow.set(); resizeCursor = false }
         if w.ignoresMouseEvents != ignore { w.ignoresMouseEvents = ignore }
     }
 
+    // MARK: resizing by the divider
+
+    private var resizing: (startY: CGFloat, startTile: CGFloat)?
+    private var resizeCursor = false
+
+    /// The divider (a separator) under this point, with a little extra room to grab it.
+    private func divider(at p: NSPoint) -> DockTile? {
+        let band = NSRect(x: glassRect.minX, y: glassRect.minY - slide, width: glassRect.width, height: glassRect.height)
+        guard band.contains(p) else { return nil }
+        return tiles.first { $0.isSeparator && !$0.leaving && p.x >= $0.x - 4 && p.x < $0.x + $0.width + 4 }
+    }
+
+    /// Dragging the divider up or down sizes the Dock, as on the real one (a point of drag, a point of icon).
+    private func drag(at p: NSPoint) {
+        guard let r = resizing else { return }
+        let t = (r.startTile + (p.y - r.startY)).rounded()
+        let clamped = max(DockSize.minTile, min(DockSize.maxTile, t))
+        guard abs(clamped - lastSetTile) >= 1 else { return }
+        lastSetTile = clamped
+        DockSize.set(tile: clamped)
+        pollDock()                                  // follow the real Dock's new layout right away
+    }
+    private var lastSetTile: CGFloat = 0
+
     private func press(at p: NSPoint) {
+        if worksAsDock, divider(at: p) != nil {
+            resizing = (p.y, DockSize.tile)
+            lastSetTile = DockSize.tile
+            NSCursor.resizeUpDown.set()
+            return
+        }
         guard worksAsDock, let t = tile(at: p) else { return }
         pressedTile = t
         t.pressed = true
     }
 
     private func release(at p: NSPoint) {
+        if resizing != nil {
+            resizing = nil
+            for d in [0.15, 0.4, 0.8] {                 // the Dock settles: take its final layout
+                DispatchQueue.main.asyncAfter(deadline: .now() + d) { [weak self] in self?.pollDock() }
+            }
+            return
+        }
         guard let t = pressedTile else { return }
         pressedTile = nil
         t.pressed = false
