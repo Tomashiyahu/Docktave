@@ -102,6 +102,28 @@ enum Geometry {
     }
 
     /// Keep new measurements (merged over the previous ones). They are used from the next load().
+    /// What the icons in the real Dock's picture showed: shift the icons by (dx, dy) points (y down) and size
+    /// them by `size` (a part of the current size). Small, steady differences only.
+    static func correct(dx: CGFloat, dy: CGFloat, size: CGFloat, current s: CGFloat, cell: CGFloat) {
+        guard abs(dx) >= 0.25 || abs(dy) >= 0.25 || abs(size - 1) >= 0.01 else { return }
+        if abs(size - 1) < 0.08 {
+            // the size grows around the centre: keep the centre where it was found
+            let ns = s * size
+            iconTop += dy - (ns - s) / 2
+            iconSize = ns
+        } else {
+            iconTop += dy
+        }
+        iconDX += dx
+        var v = current()
+        v["cell"] = Double(cell)
+        store(v)
+        raw = v
+        fittedCell = cell
+        measured = true
+        NSLog("Docktave: placement corrected by (\(dx), \(dy)), size x\(size)")
+    }
+
     /// The values in use now (for this Dock size), as stored keys.
     static func current() -> [String: Double] {
         var d: [String: Double] = ["iconTop": Double(iconTop), "iconDX": Double(iconDX), "glassLeft": Double(glassLeft),
@@ -3329,11 +3351,15 @@ enum RealIcons {
     ///    badge goes exactly there, at any Dock size.
     /// Returns how far, on average, the icons in the picture were from where the replica draws them
     /// (vertically, in points): not ~0 means the Dock was still moving.
+    /// Where the icons were found in the picture against where the replica draws them (points; y down),
+    /// and how big (as a part of the expected size): medians over all the icons.
+    struct Found { let dx: CGFloat; let dy: CGFloat; let size: CGFloat }
+
     @discardableResult
-    static func apply(_ image: CGImage, region: CGRect, tiles: [DockTile], rect: (DockTile) -> NSRect) -> CGFloat? {
+    static func apply(_ image: CGImage, region: CGRect, tiles: [DockTile], rect: (DockTile) -> NSRect) -> Found? {
         guard let img = Calibrator.pixels(image) else { return nil }
         let sx = CGFloat(image.width) / region.width, sy = CGFloat(image.height) / region.height
-        var offsets: [CGFloat] = []
+        var offsets: [CGFloat] = [], dxs: [CGFloat] = [], sizes: [CGFloat] = []
         var badges: [(x: CGFloat, y: CGFloat, d: CGFloat)] = []
         for t in tiles where !t.isSeparator {
             guard let icon = t.icon else { continue }
@@ -3368,6 +3394,8 @@ enum RealIcons {
             guard fine.score > 0.6 else { continue }               // not found: keep the app's own icon
             let sz = fine.s
             offsets.append((CGFloat(fine.y * 2 + sz) - CGFloat(ey * 2 + s0)) / 2 / sy)
+            dxs.append((CGFloat(fine.x * 2 + sz) - CGFloat(ex * 2 + s0)) / 2 / sx)
+            sizes.append(CGFloat(sz) / CGFloat(max(1, s0)))
 
             // The badge, if the Dock shows one: red, around the icon's top trailing corner (it sticks out).
             var badgeBox: CGRect?
@@ -3414,8 +3442,11 @@ enum RealIcons {
                 CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
                           space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
             }
-            // 1. the real pixels, a pixel inside the outline, without the badge
+            // 1. the real pixels, a pixel inside the outline, without the badge. (Clipped first: drawing
+            // the outline into a smaller rect only masks inside that rect, and would leave a square frame
+            // of the picture around the icon.)
             guard let rc = context() else { continue }
+            rc.clip(to: full.insetBy(dx: 1, dy: 1))
             rc.draw(crop, in: full)
             rc.setBlendMode(.destinationIn)
             rc.draw(shape, in: full.insetBy(dx: 1, dy: 1))
@@ -3439,8 +3470,9 @@ enum RealIcons {
             func med(_ a: [CGFloat]) -> CGFloat { a.sorted()[a.count / 2] }
             Geometry.badge = (med(badges.map { $0.x }), med(badges.map { $0.y }), med(badges.map { $0.d }))
         }
-        guard !offsets.isEmpty else { return nil }
-        return offsets.sorted()[offsets.count / 2]
+        guard offsets.count >= 3 else { return nil }          // too few to tell
+        func med(_ a: [CGFloat]) -> CGFloat { a.sorted()[a.count / 2] }
+        return Found(dx: med(dxs), dy: med(offsets), size: med(sizes))
     }
 }
 
@@ -3849,8 +3881,15 @@ final class ReplicaController {
         if let pic = realDockPicture, !magnifies {
             icons.slide = 0
             icons.offset = .zero
-            let off = RealIcons.apply(pic, region: pictureRegion, tiles: tiles) { self.icons.restRect($0) }
-            if let o = off, abs(o) > 1.5 { photo = nil }          // the Dock was still moving in the picture
+            let found = RealIcons.apply(pic, region: pictureRegion, tiles: tiles) { self.icons.restRect($0) }
+            if let f = found, abs(f.dy) > 3 { photo = nil }       // the Dock was still moving in the picture
+            else if let f = found {
+                // The icons sat a little off from where the replica draws them: correct the placement (and
+                // keep it), so the replica lines up with the real Dock exactly, from now on.
+                Geometry.correct(dx: f.dx, dy: f.dy, size: f.size, current: icons.iconSize, cell: cellH)
+                if let s = Geometry.iconSize { icons.iconSize = s }
+                icons.needsDisplay = true
+            }
         }
         realDockPicture = nil
         // (The real Dock's picture is no longer shown at the end: it would carry the background as it was
