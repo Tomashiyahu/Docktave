@@ -151,34 +151,20 @@ enum Geometry {
 }
 
 enum Physics {                                   // feel of the dance: Taeem 5.138, made tighter (points, seconds)
-    // The dance was tuned on the user's own Dock, at its usual size. On a much smaller or bigger Dock every
-    // height follows its size: gravity, the pushes, the limits and the hops all scale together, so the timing
-    // stays the same and only the heights change (a tiny Dock no longer throws its icons across the screen).
-    // The usual size is the Dock's size the first time this runs (kept as "physicsReferenceCell"); at it, and
-    // near it, nothing is scaled at all: the dance is exactly as tuned.
-    static var scale: CGFloat = 1
-    static func fit(cellHeight c: CGFloat) {
-        let key = "physicsReferenceCell"
-        var ref = CGFloat(UserDefaults.standard.double(forKey: key))
-        if ref <= 1, c > 1 { ref = c; UserDefaults.standard.set(Double(c), forKey: key) }
-        guard ref > 1, c > 1 else { scale = 1; return }
-        let k = c / ref
-        scale = abs(k - 1) < 0.12 ? 1 : max(0.45, min(1.35, k))
-    }
     // 0.9 used Taeem's 3400 pt/s². Higher gravity with proportionally faster impulses keeps the same
     // heights but shortens every flight: an 88 pt jump peaks after ~175 ms instead of ~230 ms.
     // (1.0 tried 8000: tighter, but beats in the air added too little and it felt less sensitive.)
-    static var gravity: CGFloat { 6000 * scale }
+    static let gravity: CGFloat = 6000
     static let restitution: CGFloat = 0.38       // elastic landing
-    static var restSpeed: CGFloat { 130 * scale }          // slower than this on landing = stop bouncing
+    static let restSpeed: CGFloat = 130          // slower than this on landing = stop bouncing
     static let step: Double = 1.0 / 240.0        // fixed physics step
     // Impulse per band (kick, bass, snare, hat): Taeem's values x sqrt(6000 / 3400) x 1.1 (a little livelier).
-    static var impulse: [CGFloat] { [706, 470, 394, 176].map { $0 * scale } }   // 1.2 x 1.15: more visible pushes in the air
+    static let impulse: [CGFloat] = [706, 470, 394, 176]   // 1.2 x 1.15: more visible pushes in the air
     static let voiceWeight: [CGFloat] = [0.91, 0.69, 0.69, 0.69]
-    static var maxPeak: CGFloat { 360 * scale }            // highest launch from the Dock
+    static let maxPeak: CGFloat = 360            // highest launch from the Dock
     static let dynamicsMin: CGFloat = 0.8        // a breakdown, against the song's last seconds: 80%
     static let dynamicsMax: CGFloat = 1.3        // a drop or a chorus: up to 130%
-    static var maxLimitHeight: CGFloat { 550 * scale }     // speed cap while airborne, as a height
+    static let maxLimitHeight: CGFloat = 550     // speed cap while airborne, as a height
     static let topMargin: CGFloat = 20           // icons never reach closer than this to the screen top
     static let pullStrength: CGFloat = 0.82      // gaps in the music make gravity up to 1.82x
     static let warmupSeconds: Double = 0.35      // gradual start, no sudden jump
@@ -192,15 +178,15 @@ enum Physics {                                   // feel of the dance: Taeem 5.1
     // Squash and stretch (visual only): a spring on the icon's proportions.
     static let squashStiffness: CGFloat = 1400
     static let squashDamping: CGFloat = 0.32
-    static var impactSquash: CGFloat { 0.00009 / scale }   // squash amount per point/s of landing speed
+    static let impactSquash: CGFloat = 0.00009   // squash amount per point/s of landing speed
     static let maxStretch: CGFloat = 0.09        // taller and narrower while flying fast
-    static var clickHop: CGFloat { 46 * scale }            // an icon you click hops this high
+    static let clickHop: CGFloat = 46            // an icon you click hops this high
     // The start: the liquid's rising wave ejects every icon from rest, into the dance.
     static let ejectDelay: Double = 0.40         // after the replica appears: when the wave reaches the icons
-    static var ejectHeight: CGFloat { 80 * scale }         // typical height of that first launch (70%...130%)
+    static let ejectHeight: CGFloat = 80         // typical height of that first launch (70%...130%)
     // Static shadow left on the Dock where a flying icon rests.
     static let shadowAlpha: CGFloat = 0.42
-    static var keyPeak: CGFloat { 460 * scale }            // a note played on the Dock: a strong, clear hop
+    static let keyPeak: CGFloat = 460            // a note played on the Dock: a strong, clear hop
 }
 
 enum Gesture {
@@ -2619,7 +2605,7 @@ class IconsView: NSView {
                     cx = systemIsRTL ? rest.maxX - g.x * rest.width : rest.minX + g.x * rest.width
                     cy = rest.maxY - g.y * rest.height
                 } else {
-                    let k = Physics.scale
+                    let k = min(1.35, max(0.45, cellH / 89))     // (the defaults were for a Dock about this size)
                     d0 = Metrics.badgeDiameter * k
                     cx = systemIsRTL ? cell.midX - Metrics.badgeCenterDX * k : cell.midX + Metrics.badgeCenterDX * k
                     cy = cell.maxY - Metrics.badgeCenterFromTop * k + t.y
@@ -3933,7 +3919,6 @@ final class ReplicaController {
         trashFull = DockProbe.trashIsFull()
         cellY = layout.cellY
         cellH = layout.cellH
-        Physics.fit(cellHeight: cellH)
         glassTarget = layout.glass
         glassRect = layout.glass
         merge(layout, animated: false)
@@ -4350,7 +4335,6 @@ final class ReplicaController {
         if !animated {
             cellY = layout.cellY
             cellH = layout.cellH
-        Physics.fit(cellHeight: cellH)
             glassRect = layout.glass
         } else if passThrough && layout.realVisible && abs(layout.cellY - cellY) > 0.5 {
             cellY = layout.cellY
