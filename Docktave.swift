@@ -99,6 +99,16 @@ enum Geometry {
     }
 
     /// Keep new measurements (merged over the previous ones). They are used from the next load().
+    /// The values in use now (for this Dock size), as stored keys.
+    static func current() -> [String: Double] {
+        var d: [String: Double] = ["iconTop": Double(iconTop), "iconDX": Double(iconDX), "glassLeft": Double(glassLeft),
+                                   "glassRight": Double(glassRight), "glassBelow": Double(glassBelow),
+                                   "glassRadius": Double(glassRadius)]
+        if let s = iconSize { d["iconSize"] = Double(s) }
+        if let h = glassHeight { d["glassHeight"] = Double(h) }
+        return d
+    }
+
     static func store(_ values: [String: Double]) {
         var d = (UserDefaults.standard.dictionary(forKey: key) as? [String: Double]) ?? [:]
         // measurements at another Dock size are of no use next to these: start over
@@ -116,20 +126,25 @@ enum Geometry {
 }
 
 enum Physics {                                   // feel of the dance: Taeem 5.138, made tighter (points, seconds)
+    // The dance was tuned on a Dock with cells about 89 points high. On a smaller or bigger Dock every height
+    // follows its size: gravity, the pushes, the limits and the hops all scale together, so the timing
+    // stays the same and only the heights change (a tiny Dock no longer throws its icons across the screen).
+    static var scale: CGFloat = 1
+    static func fit(cellHeight: CGFloat) { scale = max(0.45, min(1.35, cellHeight / 89)) }
     // 0.9 used Taeem's 3400 pt/s². Higher gravity with proportionally faster impulses keeps the same
     // heights but shortens every flight: an 88 pt jump peaks after ~175 ms instead of ~230 ms.
     // (1.0 tried 8000: tighter, but beats in the air added too little and it felt less sensitive.)
-    static let gravity: CGFloat = 6000
+    static var gravity: CGFloat { 6000 * scale }
     static let restitution: CGFloat = 0.38       // elastic landing
-    static let restSpeed: CGFloat = 130          // slower than this on landing = stop bouncing
+    static var restSpeed: CGFloat { 130 * scale }          // slower than this on landing = stop bouncing
     static let step: Double = 1.0 / 240.0        // fixed physics step
     // Impulse per band (kick, bass, snare, hat): Taeem's values x sqrt(6000 / 3400) x 1.1 (a little livelier).
-    static let impulse: [CGFloat] = [706, 470, 394, 176]   // 1.2 x 1.15: more visible pushes in the air
+    static var impulse: [CGFloat] { [706, 470, 394, 176].map { $0 * scale } }   // 1.2 x 1.15: more visible pushes in the air
     static let voiceWeight: [CGFloat] = [0.91, 0.69, 0.69, 0.69]
-    static let maxPeak: CGFloat = 360            // highest launch from the Dock
+    static var maxPeak: CGFloat { 360 * scale }            // highest launch from the Dock
     static let dynamicsMin: CGFloat = 0.8        // a breakdown, against the song's last seconds: 80%
     static let dynamicsMax: CGFloat = 1.3        // a drop or a chorus: up to 130%
-    static let maxLimitHeight: CGFloat = 550     // speed cap while airborne, as a height
+    static var maxLimitHeight: CGFloat { 550 * scale }     // speed cap while airborne, as a height
     static let topMargin: CGFloat = 20           // icons never reach closer than this to the screen top
     static let pullStrength: CGFloat = 0.82      // gaps in the music make gravity up to 1.82x
     static let warmupSeconds: Double = 0.35      // gradual start, no sudden jump
@@ -143,15 +158,15 @@ enum Physics {                                   // feel of the dance: Taeem 5.1
     // Squash and stretch (visual only): a spring on the icon's proportions.
     static let squashStiffness: CGFloat = 1400
     static let squashDamping: CGFloat = 0.32
-    static let impactSquash: CGFloat = 0.00009   // squash amount per point/s of landing speed
+    static var impactSquash: CGFloat { 0.00009 / scale }   // squash amount per point/s of landing speed
     static let maxStretch: CGFloat = 0.09        // taller and narrower while flying fast
-    static let clickHop: CGFloat = 46            // an icon you click hops this high
+    static var clickHop: CGFloat { 46 * scale }            // an icon you click hops this high
     // The start: the liquid's rising wave ejects every icon from rest, into the dance.
     static let ejectDelay: Double = 0.40         // after the replica appears: when the wave reaches the icons
-    static let ejectHeight: CGFloat = 80         // typical height of that first launch (70%...130%)
+    static var ejectHeight: CGFloat { 80 * scale }         // typical height of that first launch (70%...130%)
     // Static shadow left on the Dock where a flying icon rests.
     static let shadowAlpha: CGFloat = 0.42
-    static let keyPeak: CGFloat = 460            // a note played on the Dock: a strong, clear hop
+    static var keyPeak: CGFloat { 460 * scale }            // a note played on the Dock: a strong, clear hop
 }
 
 enum Gesture {
@@ -3119,10 +3134,17 @@ enum Calibrator {
             return (r, NSWorkspace.shared.icon(forFile: p))
         }
         let dockLevel = Int(CGWindowLevelForKey(.dockWindow))
+        // Where to look: the current estimates (fitted to this Dock size), so a very small or very big Dock is
+        // searched around the right size and place, not around the default one.
+        Geometry.fit(cell: cellH)
+        let est = Estimate(size: Geometry.iconSize ?? tile, top: Geometry.iconTop, cell: cellH)
+        // Whatever can't be measured this time keeps its estimate (never the defaults of another size).
+        let fallback: [String: Double] = Geometry.current()
         let finish: ([String: Double]) -> Void = { values in
             DispatchQueue.main.async {
                 if !values.isEmpty {
-                    var v = values
+                    var v = fallback
+                    for (k, x) in values { v[k] = x }
                     if cellH > 1 { v["cell"] = Double(cellH) }       // the Dock size these belong to
                     Geometry.store(v)
                     if apply { Geometry.load(); Geometry.fit(cell: cellH) }
@@ -3145,14 +3167,16 @@ enum Calibrator {
             SCScreenshotManager.captureImage(contentFilter: SCContentFilter(desktopIndependentWindow: bar), configuration: cfg) { image, _ in
                 guard let image = image else { finish([:]); return }
                 DispatchQueue.global(qos: .userInitiated).async {
-                    finish(measure(image, frame: frame, list: list, cellsBottom: cellsBottom, tile: tile, icons: icons))
+                    finish(measure(image, frame: frame, list: list, cellsBottom: cellsBottom, est: est, icons: icons))
                 }
             }
         }
     }
 
+    struct Estimate { let size: CGFloat; let top: CGFloat; let cell: CGFloat }
+
     private static func measure(_ image: CGImage, frame: CGRect, list: CGRect, cellsBottom: CGFloat,
-                                tile: CGFloat, icons: [(CGRect, NSImage)]) -> [String: Double] {
+                                est: Estimate, icons: [(CGRect, NSImage)]) -> [String: Double] {
         guard let img = pixels(image) else { return [:] }
         let sx = CGFloat(img.w) / frame.width, sy = CGFloat(img.h) / frame.height
         var out: [String: Double] = [:]
@@ -3189,14 +3213,17 @@ enum Calibrator {
         for (cell, icon) in icons {
             var best: (score: Float, size: Int, x: Int, y: Int) = (-1, 0, 0, 0)
             let cx = (cell.midX - frame.minX) * sx
-            let expectedTop = (cell.minY + Metrics.iconTopInset - frame.minY) * sy
-            // coarse
+            let expectedTop = (cell.minY + est.top - frame.minY) * sy
+            // coarse: around the estimate, wider (and in bigger steps) for a big Dock
+            let spread: CGFloat = max(6, (est.size * 0.12).rounded())
+            let step: CGFloat = spread > 8 ? 2 : 1
+            let reachY = max(10, est.cell * 0.15)
             var templates: [Int: Pixels] = [:]
-            for sizePt in Swift.stride(from: tile - 6, through: tile + 6, by: 1) {
+            for sizePt in Swift.stride(from: est.size - spread, through: est.size + spread, by: step) {
                 let s = Int((sizePt * sx).rounded())
                 guard let tpl = render(icon, size: s) else { continue }
                 templates[s] = tpl
-                for dy in Swift.stride(from: -Int(10 * sy), through: Int(10 * sy), by: 2) {
+                for dy in Swift.stride(from: -Int(reachY * sy), through: Int(reachY * sy), by: 2) {
                     for dx in Swift.stride(from: -Int(6 * sx), through: Int(6 * sx), by: 2) {
                         let x0 = Int(cx.rounded()) + dx - s / 2, y0 = Int(expectedTop.rounded()) + dy
                         let sc = score(img, tpl, x0, y0, stride: 3)
@@ -3207,7 +3234,7 @@ enum Calibrator {
             guard best.score > 0.5 else { continue }
             // fine
             var fine = best
-            for ds in -2...2 {
+            for ds in -3...3 {
                 let s = best.size + ds
                 guard let tpl = templates[s] ?? render(icon, size: s) else { continue }
                 for dy in -2...2 {
@@ -3722,6 +3749,7 @@ final class ReplicaController {
         trashFull = DockProbe.trashIsFull()
         cellY = layout.cellY
         cellH = layout.cellH
+        Physics.fit(cellHeight: cellH)
         glassTarget = layout.glass
         glassRect = layout.glass
         merge(layout, animated: false)
@@ -4128,6 +4156,7 @@ final class ReplicaController {
         if !animated {
             cellY = layout.cellY
             cellH = layout.cellH
+        Physics.fit(cellHeight: cellH)
             glassRect = layout.glass
         } else if passThrough && layout.realVisible && abs(layout.cellY - cellY) > 0.5 {
             cellY = layout.cellY
