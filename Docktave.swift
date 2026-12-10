@@ -3660,7 +3660,8 @@ final class ReplicaController {
     private var gestureDone = false
     private var gestureOnRealDock = false
     private var gestureOnIcon = false
-    private var restartPending = false          // the Dock changed size: start again once off
+    private var restartPending = false
+    private var sizeChange: (cell: CGFloat, items: Int, since: Double, reads: Int)?          // the Dock changed size: start again once off
     /// The menu-bar icon's place on the screen (Cocoa coordinates): the same two-finger swipe works there too.
     var iconFrame: (() -> NSRect?)?
     private func pointerOnIcon() -> Bool {
@@ -4302,7 +4303,24 @@ final class ReplicaController {
                 }
                 // The Dock changed size while dancing: dance out, then come back in at the new size
                 // (measured again), so everything lines up with it.
-                if self.phase == .active, abs(layout.cellH - self.cellH) > 1, !self.restartPending {
+                // Only a change that stays: an app being added or removed makes its cell grow from (or shrink
+                // to) nothing for a moment, which a single read would take for a resize (the Dock then went
+                // down and came back by itself). A real resize reads the same new size, again and again, with
+                // the same items, for over a second.
+                let now = CACurrentMediaTime()
+                var resized = false
+                if abs(layout.cellH - self.cellH) > 1 {
+                    if let c = self.sizeChange, abs(c.cell - layout.cellH) <= 0.5, c.items == layout.items.count {
+                        self.sizeChange = (c.cell, c.items, c.since, c.reads + 1)
+                        resized = c.reads + 1 >= 3 && now - c.since >= 1.2
+                    } else {
+                        self.sizeChange = (layout.cellH, layout.items.count, now, 1)
+                    }
+                } else {
+                    self.sizeChange = nil
+                }
+                if self.phase == .active, resized, !self.restartPending {
+                    self.sizeChange = nil
                     Trace.note(String(format: "Dock size changed (%.1f -> %.1f): restarting", Double(self.cellH), Double(layout.cellH)))
                     self.restartPending = true
                     self.stop()
