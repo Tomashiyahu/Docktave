@@ -62,6 +62,9 @@ enum Geometry {
     static var glassBelow: CGFloat = Metrics.glassDropY   // glass bottom, below the bottom of the Dock cells
     static var glassHeight: CGFloat?                  // nil = the cell height
     static var glassRadius: CGFloat = Metrics.glassRadius
+    /// Where the real Dock draws a notification badge, relative to its icon (found in the Dock's picture):
+    /// its centre from the icon's leading edge and from its top, and its height, all as parts of the icon size.
+    static var badge: (x: CGFloat, y: CGFloat, d: CGFloat)?
 
     /// The measurements as taken, and the Dock cell height they were taken at ("cell").
     private static var raw: [String: Double] = [:]
@@ -2576,18 +2579,30 @@ class IconsView: NSView {
                                             width: 4, height: 4)).fill()
             }
             if let b = t.badge, !b.isEmpty, t.appear > 0.5, iconAlpha > 0.5 {
+                // Where and how big the real Dock draws it (found in its picture), else the defaults scaled
+                // to this Dock's size. It rides with the icon.
+                let rest = restRect(t).offsetBy(dx: 0, dy: t.y)
+                let d0: CGFloat, cx: CGFloat, cy: CGFloat
+                if let g = Geometry.badge {
+                    d0 = g.d * rest.width
+                    cx = systemIsRTL ? rest.maxX - g.x * rest.width : rest.minX + g.x * rest.width
+                    cy = rest.maxY - g.y * rest.height
+                } else {
+                    let k = Physics.scale
+                    d0 = Metrics.badgeDiameter * k
+                    cx = systemIsRTL ? cell.midX - Metrics.badgeCenterDX * k : cell.midX + Metrics.badgeCenterDX * k
+                    cy = cell.maxY - Metrics.badgeCenterFromTop * k + t.y
+                }
                 let attrs: [NSAttributedString.Key: Any] = [
-                    .font: NSFont.systemFont(ofSize: Metrics.badgeFontSize, weight: .medium),
+                    .font: NSFont.systemFont(ofSize: d0 * Metrics.badgeFontSize / Metrics.badgeDiameter, weight: .medium),
                     .foregroundColor: NSColor.white
                 ]
                 let str = b as NSString
                 let ts = str.size(withAttributes: attrs)
-                let d = max(Metrics.badgeDiameter, ts.width + 9)
-                let cx = systemIsRTL ? cell.midX - Metrics.badgeCenterDX : cell.midX + Metrics.badgeCenterDX
-                let cy = cell.maxY - Metrics.badgeCenterFromTop + t.y
-                let br = NSRect(x: cx - d / 2, y: cy - d / 2, width: d, height: d)
+                let d = max(d0, ts.width + d0 * 0.36)
+                let br = NSRect(x: cx - d / 2, y: cy - d0 / 2, width: d, height: d0)
                 NSColor(srgbRed: 1.0, green: 0.27, blue: 0.23, alpha: 1).setFill()
-                NSBezierPath(ovalIn: br).fill()
+                NSBezierPath(roundedRect: br, xRadius: d0 / 2, yRadius: d0 / 2).fill()
                 str.draw(at: NSPoint(x: br.midX - ts.width / 2, y: br.midY - ts.height / 2), withAttributes: attrs)
             }
         }
@@ -3303,50 +3318,126 @@ struct GrooveLock {
 // MARK: - Real icons: the replica wears the real Dock's own pixels
 
 enum RealIcons {
-    /// Cut each icon out of a picture of the real Dock, shaped by the app icon's own outline. Each icon is
-    /// first found in the picture by matching its shape (around where the replica expects it), so the cut is
-    /// exact even if the picture is a few points off. Returns how far, on average, the icons in the picture
-    /// were from where the replica draws them (vertically, in points): not ~0 means the Dock was still moving.
+    /// Cut each icon out of a picture of the real Dock. Each icon is first found in the picture by matching
+    /// its shape (around where the replica expects it, at its expected size and a pixel or two either way,
+    /// since the Dock may draw it slightly differently), so the cut is exact. Then:
+    ///  - the real pixels are kept a pixel inside the icon's own outline, and the app's own icon fills that
+    ///    last pixel: no fringe of glass or wallpaper around the edge;
+    ///  - a notification badge baked into the picture is found (its red, by where it sits) and cut away, the
+    ///    app's own icon filling in under it: the replica draws its own badge, live, and a cleared badge
+    ///    leaves no red behind. Where the real badge sat (relative to its icon) is kept, so the replica's
+    ///    badge goes exactly there, at any Dock size.
+    /// Returns how far, on average, the icons in the picture were from where the replica draws them
+    /// (vertically, in points): not ~0 means the Dock was still moving.
     @discardableResult
     static func apply(_ image: CGImage, region: CGRect, tiles: [DockTile], rect: (DockTile) -> NSRect) -> CGFloat? {
         guard let img = Calibrator.pixels(image) else { return nil }
         let sx = CGFloat(image.width) / region.width, sy = CGFloat(image.height) / region.height
         var offsets: [CGFloat] = []
+        var badges: [(x: CGFloat, y: CGFloat, d: CGFloat)] = []
         for t in tiles where !t.isSeparator {
             guard let icon = t.icon else { continue }
             let r = rect(t)
-            let s = Int((r.width * sx).rounded())
-            guard let tpl = Calibrator.render(icon, size: s) else { continue }
+            let s0 = Int((r.width * sx).rounded())
+            guard let tpl0 = Calibrator.render(icon, size: s0) else { continue }
             let ex = Int(((r.minX - region.minX) * sx).rounded()), ey = Int(((region.maxY - r.maxY) * sy).rounded())
+            // coarse: where
             var best: (score: Float, x: Int, y: Int) = (-1, ex, ey)
             for dy in Swift.stride(from: -Int(40 * sy), through: Int(12 * sy), by: 2) {
-                for dx in Swift.stride(from: -Int(4 * sx), through: Int(4 * sx), by: 2) {
-                    let sc = Calibrator.score(img, tpl, ex + dx, ey + dy, stride: 3)
+                for dx in Swift.stride(from: -Int(8 * sx), through: Int(8 * sx), by: 2) {
+                    let sc = Calibrator.score(img, tpl0, ex + dx, ey + dy, stride: 3)
                     if sc > best.score { best = (sc, ex + dx, ey + dy) }
                 }
             }
-            var fine = best
+            // fine: exactly where, then exactly how big (each size centred on the same spot)
+            var fine: (score: Float, x: Int, y: Int, s: Int, tpl: Calibrator.Pixels) = (best.score, best.x, best.y, s0, tpl0)
             for dy in -1...1 { for dx in -1...1 {
-                let sc = Calibrator.score(img, tpl, best.x + dx, best.y + dy, stride: 1)
-                if sc > fine.score { fine = (sc, best.x + dx, best.y + dy) }
+                let sc = Calibrator.score(img, tpl0, best.x + dx, best.y + dy, stride: 1)
+                if sc > fine.score { fine = (sc, best.x + dx, best.y + dy, s0, tpl0) }
             } }
+            let cx0 = fine.x * 2 + s0, cy0 = fine.y * 2 + s0                // doubled centre
+            for ds in [-2, -1, 1, 2] {
+                let sz = s0 + ds
+                guard let tp = Calibrator.render(icon, size: sz) else { continue }
+                for dy in -1...1 { for dx in -1...1 {
+                    let x0 = (cx0 - sz) / 2 + dx, y0 = (cy0 - sz) / 2 + dy
+                    let sc = Calibrator.score(img, tp, x0, y0, stride: 1)
+                    if sc > fine.score { fine = (sc, x0, y0, sz, tp) }
+                } }
+            }
             guard fine.score > 0.6 else { continue }               // not found: keep the app's own icon
-            offsets.append(CGFloat(fine.y - ey) / sy)
-            let px = CGRect(x: fine.x, y: fine.y, width: s, height: s)
+            let sz = fine.s
+            offsets.append((CGFloat(fine.y * 2 + sz) - CGFloat(ey * 2 + s0)) / 2 / sy)
+
+            // The badge, if the Dock shows one: red, around the icon's top trailing corner (it sticks out).
+            var badgeBox: CGRect?
+            if let b = t.badge, !b.isEmpty {
+                let lead = systemIsRTL
+                let x0 = max(0, lead ? fine.x - sz * 40 / 100 : fine.x + sz * 45 / 100)
+                let x1 = min(img.w - 1, lead ? fine.x + sz * 55 / 100 : fine.x + sz * 140 / 100)
+                let y0 = max(0, fine.y - sz * 40 / 100), y1 = min(img.h - 1, fine.y + sz * 55 / 100)
+                var minX = Int.max, minY = Int.max, maxX = -1, maxY = -1, count = 0
+                if x0 < x1, y0 < y1 {
+                    for y in y0...y1 {
+                        for x in x0...x1 {
+                            let k = (y * img.w + x) * 4
+                            let R = Int(img.data[k]), G = Int(img.data[k + 1]), B = Int(img.data[k + 2]), A = Int(img.data[k + 3])
+                            guard A > 200, R > 170, R - max(G, B) > 80 else { continue }
+                            // over the icon itself, only where the icon isn't red of its own
+                            let ix = x - fine.x, iy = y - fine.y
+                            if ix >= 0, iy >= 0, ix < sz, iy < sz, fine.tpl.alpha(ix, iy) > 30 {
+                                let q = (iy * sz + ix) * 4
+                                let r2 = Int(fine.tpl.data[q]), g2 = Int(fine.tpl.data[q + 1]), b2 = Int(fine.tpl.data[q + 2])
+                                if r2 > 150 && r2 - max(g2, b2) > 60 { continue }
+                            }
+                            count += 1
+                            minX = min(minX, x); maxX = max(maxX, x); minY = min(minY, y); maxY = max(maxY, y)
+                        }
+                    }
+                }
+                if count > 20, maxY > minY {
+                    let box = CGRect(x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1)
+                    badgeBox = box
+                    let s = CGFloat(sz)
+                    let fromLead = lead ? (CGFloat(fine.x) + s - box.midX) / s : (box.midX - CGFloat(fine.x)) / s
+                    badges.append((fromLead, (box.midY - CGFloat(fine.y)) / s, box.height / s))
+                }
+            }
+
+            let px = CGRect(x: fine.x, y: fine.y, width: sz, height: sz)
             guard let crop = image.cropping(to: px) else { continue }
             let w = crop.width, h = crop.height
-            var proposed = CGRect(x: 0, y: 0, width: w, height: h)
-            guard let shape = icon.cgImage(forProposedRect: &proposed, context: nil, hints: nil),
-                  let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
-                                      space: CGColorSpaceCreateDeviceRGB(),
-                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { continue }
             let full = CGRect(x: 0, y: 0, width: w, height: h)
-            ctx.draw(crop, in: full)
-            ctx.setBlendMode(.destinationIn)
-            ctx.draw(shape, in: full)
-            guard let cut = ctx.makeImage() else { continue }
+            var proposed = full
+            guard let shape = icon.cgImage(forProposedRect: &proposed, context: nil, hints: nil) else { continue }
+            func context() -> CGContext? {
+                CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                          space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+            }
+            // 1. the real pixels, a pixel inside the outline, without the badge
+            guard let rc = context() else { continue }
+            rc.draw(crop, in: full)
+            rc.setBlendMode(.destinationIn)
+            rc.draw(shape, in: full.insetBy(dx: 1, dy: 1))
+            if let bb = badgeBox {
+                let local = CGRect(x: bb.minX - CGFloat(fine.x), y: CGFloat(h) - (bb.maxY - CGFloat(fine.y)),
+                                   width: bb.width, height: bb.height).insetBy(dx: -2.5, dy: -2.5)
+                rc.setBlendMode(.clear)
+                rc.addPath(CGPath(roundedRect: local, cornerWidth: local.height / 2, cornerHeight: local.height / 2, transform: nil))
+                rc.fillPath()
+            }
+            guard let realPart = rc.makeImage() else { continue }
+            // 2. the app's own icon under them: the clean edge, and clean where the badge was
+            guard let oc = context() else { continue }
+            oc.draw(shape, in: full)
+            oc.draw(realPart, in: full)
+            guard let cut = oc.makeImage() else { continue }
             t.shadow = makeShadow(from: icon)          // the shadow keeps the clean outline
             t.icon = NSImage(cgImage: cut, size: r.size)
+        }
+        if !badges.isEmpty {
+            func med(_ a: [CGFloat]) -> CGFloat { a.sorted()[a.count / 2] }
+            Geometry.badge = (med(badges.map { $0.x }), med(badges.map { $0.y }), med(badges.map { $0.d }))
         }
         guard !offsets.isEmpty else { return nil }
         return offsets.sorted()[offsets.count / 2]
