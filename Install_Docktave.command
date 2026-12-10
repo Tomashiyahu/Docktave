@@ -7,7 +7,7 @@
 cd "$(dirname "$0")" || exit 1
 BUNDLE_ID="local.dockbeat"
 DEST="/Applications/Docktave.app"
-VERSION="1.59"
+VERSION="1.60"
 SIGN_NAME="DockBeat Local Signing"
 KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
 WORK="$(mktemp -d)"
@@ -29,7 +29,10 @@ fi
 APP="$WORK/Docktave.app"
 mkdir -p "$APP/Contents/MacOS"
 echo "Building..."
-if ! swiftc -O -swift-version 5 Docktave.swift -o "$APP/Contents/MacOS/Docktave" >"$LOG" 2>&1; then
+# Built for macOS 26 and later, whatever this Mac's tools default to (a newer SDK than the system
+# would otherwise make an app this Mac refuses to open).
+ARCH="$(uname -m)"
+if ! swiftc -O -swift-version 5 -target "$ARCH-apple-macos26.0" Docktave.swift -o "$APP/Contents/MacOS/Docktave" >"$LOG" 2>&1; then
   echo ""
   echo "BUILD FAILED. Your existing version (if any) was left in place."
   echo "---- error output ----"
@@ -137,7 +140,10 @@ fi
 
 # 5. Install and launch
 cp -R "$APP" "$DEST" || { echo "Could not copy to /Applications."; pause; exit 1; }
-xattr -dr com.apple.quarantine "$DEST" >/dev/null 2>&1
+xattr -cr "$DEST" >/dev/null 2>&1
+chmod +x "$DEST/Contents/MacOS/Docktave"
+# Tell Finder about the new app right away (no stale "can't open" badge from an earlier attempt)
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$DEST" >/dev/null 2>&1
 rm -rf "$WORK"
 open "$DEST"
 echo ""
