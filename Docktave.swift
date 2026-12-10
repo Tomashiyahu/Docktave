@@ -151,11 +151,20 @@ enum Geometry {
 }
 
 enum Physics {                                   // feel of the dance: Taeem 5.138, made tighter (points, seconds)
-    // The dance was tuned on a Dock with cells about 89 points high. On a smaller or bigger Dock every height
-    // follows its size: gravity, the pushes, the limits and the hops all scale together, so the timing
+    // The dance was tuned on the user's own Dock, at its usual size. On a much smaller or bigger Dock every
+    // height follows its size: gravity, the pushes, the limits and the hops all scale together, so the timing
     // stays the same and only the heights change (a tiny Dock no longer throws its icons across the screen).
+    // The usual size is the Dock's size the first time this runs (kept as "physicsReferenceCell"); at it, and
+    // near it, nothing is scaled at all: the dance is exactly as tuned.
     static var scale: CGFloat = 1
-    static func fit(cellHeight: CGFloat) { scale = max(0.45, min(1.35, cellHeight / 89)) }
+    static func fit(cellHeight c: CGFloat) {
+        let key = "physicsReferenceCell"
+        var ref = CGFloat(UserDefaults.standard.double(forKey: key))
+        if ref <= 1, c > 1 { ref = c; UserDefaults.standard.set(Double(c), forKey: key) }
+        guard ref > 1, c > 1 else { scale = 1; return }
+        let k = c / ref
+        scale = abs(k - 1) < 0.12 ? 1 : max(0.45, min(1.35, k))
+    }
     // 0.9 used Taeem's 3400 pt/s². Higher gravity with proportionally faster impulses keeps the same
     // heights but shortens every flight: an 88 pt jump peaks after ~175 ms instead of ~230 ms.
     // (1.0 tried 8000: tighter, but beats in the air added too little and it felt less sensitive.)
