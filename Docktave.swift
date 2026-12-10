@@ -3361,74 +3361,122 @@ enum RealIcons {
         let sx = CGFloat(image.width) / region.width, sy = CGFloat(image.height) / region.height
         var offsets: [CGFloat] = [], dxs: [CGFloat] = [], sizes: [CGFloat] = []
         var badges: [(x: CGFloat, y: CGFloat, d: CGFloat)] = []
-        for t in tiles where !t.isSeparator {
-            guard let icon = t.icon else { continue }
-            let r = rect(t)
+        typealias Match = (score: Float, x: Int, y: Int, s: Int, tpl: Calibrator.Pixels)
+        // Where (and how big) an icon is in the picture. `sizes`: the size changes to try, in pixels.
+        var coarse: [ObjectIdentifier: (x: Int, y: Int)] = [:]
+        func locate(_ t: DockTile, _ icon: NSImage, _ r: NSRect, sizes: [Int]) -> (Match, Int, Int, Int)? {
             let s0 = Int((r.width * sx).rounded())
-            guard let tpl0 = Calibrator.render(icon, size: s0) else { continue }
+            guard let tpl0 = Calibrator.render(icon, size: s0) else { return nil }
             let ex = Int(((r.minX - region.minX) * sx).rounded()), ey = Int(((region.maxY - r.maxY) * sy).rounded())
-            // coarse: where
-            var best: (score: Float, x: Int, y: Int) = (-1, ex, ey)
-            for dy in Swift.stride(from: -Int(40 * sy), through: Int(12 * sy), by: 2) {
-                for dx in Swift.stride(from: -Int(8 * sx), through: Int(8 * sx), by: 2) {
-                    let sc = Calibrator.score(img, tpl0, ex + dx, ey + dy, stride: 3)
-                    if sc > best.score { best = (sc, ex + dx, ey + dy) }
+            // coarse: where (once per icon)
+            var best: (x: Int, y: Int)
+            if let c = coarse[ObjectIdentifier(t)] { best = c } else {
+                var b: (score: Float, x: Int, y: Int) = (-1, ex, ey)
+                for dy in Swift.stride(from: -Int(40 * sy), through: Int(12 * sy), by: 2) {
+                    for dx in Swift.stride(from: -Int(8 * sx), through: Int(8 * sx), by: 2) {
+                        let sc = Calibrator.score(img, tpl0, ex + dx, ey + dy, stride: 3)
+                        if sc > b.score { b = (sc, ex + dx, ey + dy) }
+                    }
                 }
+                best = (b.x, b.y)
+                coarse[ObjectIdentifier(t)] = best
             }
-            // fine: exactly where, then exactly how big (each size centred on the same spot)
-            var fine: (score: Float, x: Int, y: Int, s: Int, tpl: Calibrator.Pixels) = (best.score, best.x, best.y, s0, tpl0)
+            // fine: exactly where, at each size tried (each centred on the same spot)
+            var fine: Match = (-1, best.x, best.y, s0, tpl0)
             for dy in -1...1 { for dx in -1...1 {
                 let sc = Calibrator.score(img, tpl0, best.x + dx, best.y + dy, stride: 1)
                 if sc > fine.score { fine = (sc, best.x + dx, best.y + dy, s0, tpl0) }
             } }
             let cx0 = fine.x * 2 + s0, cy0 = fine.y * 2 + s0                // doubled centre
-            for ds in [-2, -1, 1, 2] {
+            var out: Match = sizes.contains(0) ? fine : (-1, fine.x, fine.y, s0, tpl0)
+            for ds in sizes where ds != 0 {
                 let sz = s0 + ds
                 guard let tp = Calibrator.render(icon, size: sz) else { continue }
                 for dy in -1...1 { for dx in -1...1 {
                     let x0 = (cx0 - sz) / 2 + dx, y0 = (cy0 - sz) / 2 + dy
                     let sc = Calibrator.score(img, tp, x0, y0, stride: 1)
-                    if sc > fine.score { fine = (sc, x0, y0, sz, tp) }
+                    if sc > out.score { out = (sc, x0, y0, sz, tp) }
                 } }
             }
+            return (out, s0, ex, ey)
+        }
+        // The Dock draws every icon at one size: find it over all of them (the median), then cut every icon
+        // at that size. (Size by size, a flat icon like After Effects' could match a pixel bigger or smaller,
+        // and its picture would come out scaled.)
+        var deltas: [Int] = []
+        for t in tiles where !t.isSeparator {
+            guard let icon = t.icon, let m = locate(t, icon, rect(t), sizes: [-2, -1, 0, 1, 2]), m.0.score > 0.6 else { continue }
+            deltas.append(m.0.s - m.1)
+        }
+        let ds = deltas.count >= 3 ? deltas.sorted()[deltas.count / 2] : 0
+
+        for t in tiles where !t.isSeparator {
+            guard let icon = t.icon else { continue }
+            let r = rect(t)
+            guard let m = locate(t, icon, r, sizes: [ds]) else { continue }
+            let fine = m.0, s0 = m.1, ex = m.2, ey = m.3
             guard fine.score > 0.6 else { continue }               // not found: keep the app's own icon
             let sz = fine.s
             offsets.append((CGFloat(fine.y * 2 + sz) - CGFloat(ey * 2 + s0)) / 2 / sy)
             dxs.append((CGFloat(fine.x * 2 + sz) - CGFloat(ex * 2 + s0)) / 2 / sx)
             sizes.append(CGFloat(sz) / CGFloat(max(1, s0)))
 
-            // The badge, if the Dock shows one: red, around the icon's top trailing corner (it sticks out).
+            // The badge, if the Dock shows one: the red blob at the icon's top corner (top right; top left in
+            // a right-to-left system). Only the one blob touching that corner counts, found by growing from the
+            // red pixel nearest to it: a red neighbour icon (Music, say) is never taken for part of it.
             var badgeBox: CGRect?
             if let b = t.badge, !b.isEmpty {
                 let lead = systemIsRTL
-                let x0 = max(0, lead ? fine.x - sz * 40 / 100 : fine.x + sz * 45 / 100)
-                let x1 = min(img.w - 1, lead ? fine.x + sz * 55 / 100 : fine.x + sz * 140 / 100)
-                let y0 = max(0, fine.y - sz * 40 / 100), y1 = min(img.h - 1, fine.y + sz * 55 / 100)
-                var minX = Int.max, minY = Int.max, maxX = -1, maxY = -1, count = 0
+                let x0 = max(0, lead ? fine.x - sz * 20 / 100 : fine.x + sz * 45 / 100)
+                let x1 = min(img.w - 1, lead ? fine.x + sz * 55 / 100 : fine.x + sz * 120 / 100)
+                let y0 = max(0, fine.y - sz * 20 / 100), y1 = min(img.h - 1, fine.y + sz * 55 / 100)
+                func isRed(_ x: Int, _ y: Int) -> Bool {
+                    let k = (y * img.w + x) * 4
+                    let R = Int(img.data[k]), G = Int(img.data[k + 1]), B = Int(img.data[k + 2]), A = Int(img.data[k + 3])
+                    guard A > 200, R > 160, R - max(G, B) > 70 else { return false }
+                    // over the icon itself, only where the icon isn't red of its own
+                    let ix = x - fine.x, iy = y - fine.y
+                    if ix >= 0, iy >= 0, ix < sz, iy < sz, fine.tpl.alpha(ix, iy) > 30 {
+                        let q = (iy * sz + ix) * 4
+                        let r2 = Int(fine.tpl.data[q]), g2 = Int(fine.tpl.data[q + 1]), b2 = Int(fine.tpl.data[q + 2])
+                        if r2 > 150 && r2 - max(g2, b2) > 60 { return false }
+                    }
+                    return true
+                }
                 if x0 < x1, y0 < y1 {
-                    for y in y0...y1 {
-                        for x in x0...x1 {
-                            let k = (y * img.w + x) * 4
-                            let R = Int(img.data[k]), G = Int(img.data[k + 1]), B = Int(img.data[k + 2]), A = Int(img.data[k + 3])
-                            guard A > 200, R > 170, R - max(G, B) > 80 else { continue }
-                            // over the icon itself, only where the icon isn't red of its own
-                            let ix = x - fine.x, iy = y - fine.y
-                            if ix >= 0, iy >= 0, ix < sz, iy < sz, fine.tpl.alpha(ix, iy) > 30 {
-                                let q = (iy * sz + ix) * 4
-                                let r2 = Int(fine.tpl.data[q]), g2 = Int(fine.tpl.data[q + 1]), b2 = Int(fine.tpl.data[q + 2])
-                                if r2 > 150 && r2 - max(g2, b2) > 60 { continue }
-                            }
+                    // the seed: the red pixel nearest the corner
+                    let cxn = lead ? fine.x + sz * 12 / 100 : fine.x + sz * 88 / 100, cyn = fine.y + sz * 12 / 100
+                    var seed: (x: Int, y: Int)?
+                    var bestD = Int.max
+                    for y in y0...y1 { for x in x0...x1 where isRed(x, y) {
+                        let d = (x - cxn) * (x - cxn) + (y - cyn) * (y - cyn)
+                        if d < bestD { bestD = d; seed = (x, y) }
+                    } }
+                    if let sd = seed, bestD <= (sz * 30 / 100) * (sz * 30 / 100) {
+                        let rw = x1 - x0 + 1
+                        var seen = [Bool](repeating: false, count: rw * (y1 - y0 + 1))
+                        var stack = [sd]
+                        seen[(sd.y - y0) * rw + (sd.x - x0)] = true
+                        var minX = sd.x, maxX = sd.x, minY = sd.y, maxY = sd.y, count = 0
+                        while let p = stack.popLast() {
                             count += 1
-                            minX = min(minX, x); maxX = max(maxX, x); minY = min(minY, y); maxY = max(maxY, y)
+                            minX = min(minX, p.x); maxX = max(maxX, p.x); minY = min(minY, p.y); maxY = max(maxY, p.y)
+                            for (nx, ny) in [(p.x + 1, p.y), (p.x - 1, p.y), (p.x, p.y + 1), (p.x, p.y - 1)] {
+                                guard nx >= x0, nx <= x1, ny >= y0, ny <= y1 else { continue }
+                                let i = (ny - y0) * rw + (nx - x0)
+                                if !seen[i] && isRed(nx, ny) { seen[i] = true; stack.append((nx, ny)) }
+                            }
+                        }
+                        let bh = maxY - minY + 1
+                        // a badge: big enough to be one, and never bigger than half the icon
+                        if count > 20, bh > sz / 8, bh < sz / 2 {
+                            let box = CGRect(x: minX, y: minY, width: maxX - minX + 1, height: bh)
+                            badgeBox = box
+                            let s = CGFloat(sz)
+                            let fromLead = lead ? (CGFloat(fine.x) + s - box.midX) / s : (box.midX - CGFloat(fine.x)) / s
+                            badges.append((fromLead, (box.midY - CGFloat(fine.y)) / s, box.height / s))
                         }
                     }
-                }
-                if count > 20, maxY > minY {
-                    let box = CGRect(x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1)
-                    badgeBox = box
-                    let s = CGFloat(sz)
-                    let fromLead = lead ? (CGFloat(fine.x) + s - box.midX) / s : (box.midX - CGFloat(fine.x)) / s
-                    badges.append((fromLead, (box.midY - CGFloat(fine.y)) / s, box.height / s))
                 }
             }
 
