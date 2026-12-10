@@ -3757,8 +3757,13 @@ final class ReplicaController {
         piano.start()                            // first: then the tap can leave our own sound out
         let tap = audio
         audioWork.async { _ = tap.start() }      // (creating the tap can take a while: not on the main thread)
-        let region = backdropRegion
         let proceed = { [weak self] in
+            guard let self0 = self else { return }
+            // Where to take the pictures: from the Dock as read now, after a first measurement (if there was
+            // one): a just resized Dock would otherwise be pictured where the old estimates put it.
+            let now = DockLayout.read(screenHeight: scr.frame.height) ?? layout
+            self0.backdropRegion = ReplicaController.region(for: now.glass, screen: scr)
+            let region = self0.backdropRegion
             // Two pictures at once: behind the Dock (without it), and the Dock itself (for its real icons).
             var behind: CGImage?, withDock: CGImage?, pending = 2
             let done = {
@@ -3767,8 +3772,7 @@ final class ReplicaController {
                 guard pending == 0, let self = self, self.phase == .preparing else { return }
                 self.phase = .off
                 // Read again: the capture (and a first measurement) took a moment.
-                let fresh = DockLayout.read(screenHeight: scr.frame.height) ?? layout
-                if !Geometry.measured { self.backdropRegion = ReplicaController.region(for: fresh.glass, screen: scr) }
+                let fresh = DockLayout.read(screenHeight: scr.frame.height) ?? now
                 self.realDockPicture = fresh.realVisible ? withDock : nil
                 self.pictureRegion = region                        // where both pictures were taken
                 self.present(scr, fresh, backdrop: behind)
@@ -3882,7 +3886,10 @@ final class ReplicaController {
             icons.slide = 0
             icons.offset = .zero
             let found = RealIcons.apply(pic, region: pictureRegion, tiles: tiles) { self.icons.restRect($0) }
-            if let f = found, abs(f.dy) > 3 { photo = nil }       // the Dock was still moving in the picture
+            // A Dock that stays put can't have been moving in the picture: any steady difference is ours to
+            // correct (a just resized Dock can be several points off). One that hides itself may have been.
+            let moving: CGFloat = RealDock.autohide ? 3 : 10
+            if let f = found, abs(f.dy) > moving || abs(f.dx) > 10 { photo = nil }   // the Dock was moving in the picture
             else if let f = found {
                 // The icons sat a little off from where the replica draws them: correct the placement (and
                 // keep it), so the replica lines up with the real Dock exactly, from now on.
