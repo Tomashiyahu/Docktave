@@ -5374,6 +5374,9 @@ enum Updates {
                        let link = a["browser_download_url"] as? String { zip = URL(string: link); break }
                 }
                 let page = URL(string: json["html_url"] as? String ?? "") ?? URL(string: "https://github.com/\(repo)/releases")!
+                // No zip attached (or its upload failed)? The release's own source archive has everything
+                // the installer needs too.
+                if zip == nil, let src = json["zipball_url"] as? String { zip = URL(string: src) }
                 if let zip = zip { release = Release(version: version, zip: zip, page: page) }
                 else { problem = "The newest release has no download yet." }
             } else {

@@ -7,7 +7,7 @@
 cd "$(dirname "$0")" || exit 1
 BUNDLE_ID="local.dockbeat"
 DEST="/Applications/Docktave.app"
-VERSION="1.61"
+VERSION="1.62"
 SIGN_NAME="DockBeat Local Signing"
 KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
 WORK="$(mktemp -d)"
@@ -163,7 +163,7 @@ echo "Test: play music, put the pointer on the Dock and swipe up with two finger
 
 # Success. If there is nothing left to do, close this Terminal window by itself.
 # (A first-time setup keeps the window open: it has instructions to follow.)
-if [ "$KEEP_PERMS" = "1" ]; then
+if [ "$KEEP_PERMS" = "1" ] && [ -z "$DOCKTAVE_KEEP_WINDOW" ]; then
   echo ""
   echo "This window closes by itself..."
   MY_TTY="$(tty)"

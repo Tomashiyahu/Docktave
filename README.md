@@ -17,11 +17,15 @@
 
 ## Install
 
-1. Download the latest release zip from [Releases](../../releases) and unzip it.
-2. Double-click `Install_Docktave.command`. The first time, right-click it and choose Open instead.
-   If macOS says you don't have the privileges to run it, open Terminal and run `bash ` followed by the file (drag the file into the Terminal window), then press Return.
-3. The installer builds Docktave on your Mac with Apple's command line tools. If they're missing, it offers to install them.
-4. When it asks, allow **Accessibility** and **System Audio Recording**.
+Open **Terminal** and paste this line, then press Return:
+
+```
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/Tomashiyahu/Docktave/main/install.sh)"
+```
+
+It downloads the newest Docktave and builds it on your Mac with Apple's command line tools. If they're missing, it offers to install them. Nothing needs unzipping, and no Gatekeeper warnings appear. When it asks, allow **Accessibility** and **System Audio Recording**.
+
+Or download the latest zip from [Releases](../../releases), unzip it, right-click `Install_Docktave.command` and choose Open.
 
 To update, use **Update Now** in Docktave's menu. A dot on the menu-bar icon means a new version is waiting.
 
