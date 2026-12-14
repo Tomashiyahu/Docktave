@@ -1407,7 +1407,6 @@ final class MouseCatcher {
     var isOver: ((NSPoint) -> Bool)?
     var onDown: ((NSPoint) -> Void)?
     var onUp: ((NSPoint) -> Void)?
-    var onDrag: ((NSPoint) -> Void)?
     var onScroll: ((NSEvent) -> Void)?
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
@@ -1452,9 +1451,7 @@ final class MouseCatcher {
             onDown?(p)
             return nil
         case .leftMouseDragged:
-            guard holding else { return Unmanaged.passUnretained(event) }
-            onDrag?(p)
-            return nil
+            return holding ? nil : Unmanaged.passUnretained(event)
         case .leftMouseUp:
             guard holding else { return Unmanaged.passUnretained(event) }
             holding = false
@@ -2573,7 +2570,6 @@ class IconsView: NSView {
         let shadow = CALayer(), icon = CALayer(), light = CALayer(), dot = CALayer(), badge = CALayer(), line = CALayer()
         var dim: CALayer?
         weak var shownIcon: NSImage?
-        var shownAt: CGFloat = 0               // the icon size its pixels were chosen for
         weak var shownShadow: NSImage?
         var badgeKey = ""
         var badgeSize = CGSize.zero
@@ -2711,9 +2707,7 @@ class IconsView: NSView {
             // the icon
             let r = iconRect(t)
             if let icon = t.icon, t.appear > 0.01 {
-                // (also when the Dock has grown or shrunk a good deal since: a sharper or lighter version)
-                if p.shownIcon !== icon || abs(iconSize - p.shownAt) > 0.15 * p.shownAt {
-                    p.shownAt = iconSize
+                if p.shownIcon !== icon {
                     let px = IconsView.pixels(of: icon, points: iconSize, scale: scale)
                     p.icon.contents = px
                     p.light.contents = px
@@ -3058,7 +3052,6 @@ final class DockRootView: NSView {
     var onPress: ((NSPoint) -> Void)?
     var onRelease: ((NSPoint) -> Void)?
     var onMenu: ((NSPoint) -> Void)?
-    var onDrag: ((NSPoint) -> Void)?
     var onScroll: ((NSEvent) -> Void)?
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -3068,7 +3061,6 @@ final class DockRootView: NSView {
         if event.modifierFlags.contains(.control) { onMenu?(event.locationInWindow) } else { onPress?(event.locationInWindow) }
     }
     override func mouseUp(with event: NSEvent) { onRelease?(event.locationInWindow) }
-    override func mouseDragged(with event: NSEvent) { onDrag?(event.locationInWindow) }
     override func rightMouseDown(with event: NSEvent) { onMenu?(event.locationInWindow) }
     override func scrollWheel(with event: NSEvent) { onScroll?(event) }
 }
@@ -3081,30 +3073,6 @@ struct MeterFrame {
     var spec: [CGFloat] = []
     var taps: [CGFloat] = []
     var held: [CGFloat] = []
-}
-
-// MARK: - The Dock's size (dragging the divider, as on the real Dock)
-
-enum DockSize {
-    private typealias GetFn = @convention(c) () -> Float
-    private typealias SetFn = @convention(c) (Float) -> Void
-    private static let handle = UnsafeMutableRawPointer(bitPattern: -2)      // RTLD_DEFAULT
-    static let minTile: CGFloat = 16, maxTile: CGFloat = 128
-
-    /// The icon size setting, in points (16…128).
-    static var tile: CGFloat {
-        if let s = dlsym(handle, "CoreDockGetTileSize") {
-            let v = CGFloat(unsafeBitCast(s, to: GetFn.self)())               // 0…1
-            return minTile + (maxTile - minTile) * max(0, min(1, v))
-        }
-        return CGFloat((UserDefaults(suiteName: "com.apple.dock")?.object(forKey: "tilesize") as? NSNumber)?.doubleValue ?? 64)
-    }
-
-    /// Set it, live (the call System Settings' slider makes; no Dock restart).
-    static func set(tile t: CGFloat) {
-        let v = Float((max(minTile, min(maxTile, t)) - minTile) / (maxTile - minTile))
-        if let s = dlsym(handle, "CoreDockSetTileSize") { unsafeBitCast(s, to: SetFn.self)(v) }
-    }
 }
 
 // MARK: - The real Dock: hide it under the replica, bring it back on exit
@@ -3862,10 +3830,6 @@ final class ReplicaController {
             guard let self = self, let w = self.window else { return }
             self.release(at: w.convertPoint(fromScreen: p))
         }
-        mouse.onDrag = { [weak self] p in
-            guard let self = self, let w = self.window else { return }
-            self.drag(at: w.convertPoint(fromScreen: p))
-        }
         mouse.onScroll = { [weak self] e in self?.scroll(e, onReplica: true) }
         mouse.start()
     }
@@ -4103,7 +4067,6 @@ final class ReplicaController {
         root.wantsLayer = true
         root.onPress = { [weak self] p in self?.press(at: p) }
         root.onRelease = { [weak self] p in self?.release(at: p) }
-        root.onDrag = { [weak self] p in self?.drag(at: p) }
         root.onMenu = { [weak self] p in self?.menu(at: p) }
 
         // Under everything: the picture of what is behind the Dock (hides the real Dock as it moves).
@@ -4377,9 +4340,6 @@ final class ReplicaController {
     private var frameTime: Double = 0
 
     private func teardown() {
-        resizing = nil
-        cleanIconsForResize = false
-        if resizeCursor { NSCursor.arrow.set(); resizeCursor = false }
         if frameCount > 60 {
             Trace.note(String(format: "dance: %.0f s, %.1f frames a second, %d slow frames (%.1f%%)", frameTime,
                               Double(frameCount) / max(0.001, frameTime), slowFrames, 100 * Double(slowFrames) / Double(frameCount)))
@@ -4576,22 +4536,12 @@ final class ReplicaController {
                 } else {
                     self.sizeChange = nil
                 }
-                // Our own drag of the divider is followed at once; a change from outside (System Settings) once
-                // it stays. Either way the Dock is resized as it is, live: no going down and coming back.
-                if self.phase == .active, self.resizing != nil, abs(layout.cellH - self.cellH) > 0.2 {
+                if self.phase == .active, resized, !self.restartPending {
                     self.sizeChange = nil
-                    self.applyLiveSize(layout)
-                    self.realDockShowing = layout.realVisible
-                    self.placeAboveDock()
-                    return
-                }
-                if self.phase == .active, resized {
-                    self.sizeChange = nil
-                    Trace.note(String(format: "Dock size changed (%.1f -> %.1f): following", Double(self.cellH), Double(layout.cellH)))
-                    self.applyLiveSize(layout)
-                    self.settleAfterResize()
-                    self.realDockShowing = layout.realVisible
-                    self.placeAboveDock()
+                    Trace.note(String(format: "Dock size changed (%.1f -> %.1f): restarting", Double(self.cellH), Double(layout.cellH)))
+                    self.restartPending = true
+                    self.stop()
+                    self.onStateChange?()
                     return
                 }
                 self.merge(layout, animated: true)
@@ -4972,107 +4922,6 @@ final class ReplicaController {
         return tiles.first { !$0.isSeparator && !$0.leaving && p.x >= $0.x && p.x < $0.x + $0.width }
     }
 
-    // MARK: the Dock's size, live
-
-    private var resizing: (startY: CGFloat, startTile: CGFloat)?
-    private var lastSetTile: CGFloat = 0
-    private var cleanIconsForResize = false
-    private var resizeCursor = false
-
-    /// A new Dock size while dancing. Everything follows in proportion (the placement inside the glass is
-    /// an estimate from the size before, exact again after `settleAfterResize`): cells, glass, corners,
-    /// icons, the picture behind (stretched for now). The cells keep their bottom, as the real Dock's do.
-    private func applyLiveSize(_ layout: DockLayout) {
-        guard let scr = screen else { return }
-        // what the layout was computed from (the old estimates), so it can be put together again from the new
-        let below = Geometry.glassBelow, left = Geometry.glassLeft, right = Geometry.glassRight
-        let listX = layout.glass.minX - left, listW = layout.glass.width + left - right
-        let cocoaY = layout.glass.minY + below
-        Geometry.fit(cell: layout.cellH)
-        let g = NSRect(x: listX + Geometry.glassLeft, y: cocoaY - Geometry.glassBelow,
-                       width: listW - Geometry.glassLeft + Geometry.glassRight, height: Geometry.glassHeight ?? layout.cellH)
-        cellY = layout.cellY
-        cellH = layout.cellH
-        // The icons cut from the real Dock's picture were for the old size: the apps' own clean ones now.
-        if !cleanIconsForResize {
-            cleanIconsForResize = true
-            var used: [String: Int] = [:]
-            var fresh: [String: DockItem] = [:]
-            for (item, _) in layout.items {
-                let base = ReplicaController.key(for: item)
-                let n = used[base, default: 0]
-                used[base] = n + 1
-                fresh[n == 0 ? base : base + "#\(n)"] = item
-            }
-            for t in tiles where !t.isSeparator {
-                guard let item = fresh[t.key], let icon = loadIcon(item) else { continue }
-                t.icon = icon
-                t.shadow = makeShadow(from: icon)
-            }
-        }
-        merge(layout, animated: true)
-        for t in tiles where !t.leaving { t.x = t.targetX }       // at once: a resize is not an app moving
-        glassRect = g
-        glassTarget = g
-        let size = Geometry.iconSize ?? DockSize.tile
-        icons.iconSize = size
-        labels.iconSize = size
-        icons.cellY = cellY; icons.cellH = cellH
-        labels.cellY = cellY; labels.cellH = cellH
-        glass?.cornerRadius = Geometry.glassRadius
-        backdrop?.layer?.cornerRadius = Geometry.glassRadius + 1
-        hideDistance = g.maxY + 24
-        // the picture behind: stretched over the new shape until it is taken again
-        let region = ReplicaController.region(for: g, screen: scr)
-        let bottom = min(region.maxY, max(0, g.minY - 1))
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        backdrop?.frame = CGRect(x: region.minX, y: bottom, width: region.width, height: region.maxY - bottom)
-        strip?.frame = CGRect(x: region.minX, y: region.minY, width: region.width, height: max(0, bottom - region.minY))
-        CATransaction.commit()
-        applyLayout()
-    }
-
-    /// The size has settled: take the picture behind again and, where the real Dock can be seen (under the
-    /// replica), find its icons in a new picture of it: exact placement, and its own icons again.
-    private func settleAfterResize() {
-        cleanIconsForResize = false
-        for d in [0.2, 0.6] { DispatchQueue.main.asyncAfter(deadline: .now() + d) { [weak self] in self?.pollDock() } }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in
-            guard let self = self, self.phase == .active, self.resizing == nil, let scr = self.screen else { return }
-            self.lastBackdrop = 0                                   // (the frame takes the new picture)
-            let magnifies = UserDefaults(suiteName: "com.apple.dock")?.bool(forKey: "magnification") ?? false
-            guard self.realDockShowing, !magnifies else { return }
-            let region = ReplicaController.region(for: self.glassTarget, screen: scr)
-            let cell = self.cellH
-            Backdrop.capture(region: region, screenHeight: scr.frame.height, scale: scr.backingScaleFactor, keepDock: true) { [weak self] image in
-                guard let self = self, let image = image, self.phase == .active, self.resizing == nil,
-                      abs(self.cellH - cell) < 0.5 else { return }
-                let slide = self.icons.slide, offset = self.icons.offset
-                self.icons.slide = 0
-                self.icons.offset = .zero
-                let found = RealIcons.apply(image, region: region, tiles: self.tiles) { self.icons.restRect($0) }
-                if let f = found, abs(f.dy) <= 10, abs(f.dx) <= 10 {
-                    Geometry.correct(dx: f.dx, dy: f.dy, size: f.size, current: self.icons.iconSize, cell: self.cellH)
-                    if let s = Geometry.iconSize { self.icons.iconSize = s; self.labels.iconSize = s }
-                }
-                self.icons.slide = slide
-                self.icons.offset = offset
-            }
-        }
-    }
-
-    /// Dragging the divider up or down sizes the Dock, as on the real one (a point of drag, a point of icon).
-    private func drag(at p: NSPoint) {
-        guard let r = resizing, phase == .active else { return }
-        let t = max(DockSize.minTile, min(DockSize.maxTile, (r.startTile + (p.y - r.startY)).rounded()))
-        guard abs(t - lastSetTile) >= 1 else { return }
-        lastSetTile = t
-        DockSize.set(tile: t)
-        pollDock()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in self?.pollDock() }
-    }
-
     /// On a divider (a separator), with a little room around it.
     private func onDivider(_ p: NSPoint) -> Bool {
         let band = NSRect(x: glassRect.minX, y: glassRect.minY - slide, width: glassRect.width, height: glassRect.height)
@@ -5090,12 +4939,10 @@ final class ReplicaController {
         let p = NSPoint(x: m.x - scr.frame.minX, y: m.y - scr.frame.minY)
         if passThrough {
             if labels.hovered != nil { labels.hovered = nil }   // names come from the real Dock
-            // The real Dock takes the mouse, except on its divider: there the replica takes it, and sizes
-            // the Dock itself (so both change together).
-            let onLine = resizing != nil || (phase == .active && onDivider(p))
-            let ignore = !onLine
+            // The real Dock takes the mouse, except on its divider: that one is shown but can't be dragged
+            // (a Dock resized while dancing would not line up). The replica takes those clicks and ignores them.
+            let ignore = !onDivider(p)
             if w.ignoresMouseEvents != ignore { w.ignoresMouseEvents = ignore }
-            showResizeCursor(onLine)
             return
         }
         let over = tile(at: p)
@@ -5113,35 +4960,17 @@ final class ReplicaController {
         }
         if labels.hovered !== label { labels.hovered = label }
         let onGlass = glassRect.offsetBy(dx: 0, dy: -slide).insetBy(dx: 0, dy: -2).contains(p)
-        let ignore = over == nil && !onGlass && pressedTile == nil && resizing == nil
+        let ignore = over == nil && !onGlass && pressedTile == nil
         if w.ignoresMouseEvents != ignore { w.ignoresMouseEvents = ignore }
-        showResizeCursor(resizing != nil || (phase == .active && onDivider(p)))
-    }
-
-    /// The up-down arrows over the divider, as on the real Dock.
-    private func showResizeCursor(_ on: Bool) {
-        if on { NSCursor.resizeUpDown.set(); resizeCursor = true }
-        else if resizeCursor { NSCursor.arrow.set(); resizeCursor = false }
     }
 
     private func press(at p: NSPoint) {
-        if phase == .active, onDivider(p) {                     // the divider: drag it to size the Dock
-            resizing = (p.y, DockSize.tile)
-            lastSetTile = DockSize.tile
-            NSCursor.resizeUpDown.set()
-            return
-        }
         guard worksAsDock, let t = tile(at: p) else { return }
         pressedTile = t
         t.pressed = true
     }
 
     private func release(at p: NSPoint) {
-        if resizing != nil {
-            resizing = nil
-            settleAfterResize()
-            return
-        }
         guard let t = pressedTile else { return }
         pressedTile = nil
         t.pressed = false
@@ -5340,7 +5169,7 @@ final class ReplicaController {
     }
 
     private func refreshBackdrop(now: Double) {
-        guard phase == .active, resizing == nil, let scr = screen, let back = backdrop, !back.isHidden, !backdropBusy else { return }
+        guard phase == .active, let scr = screen, let back = backdrop, !back.isHidden, !backdropBusy else { return }
         // Frosted, the picture needs no refreshing while things move behind it: only when the Dock changes
         // size, or another Space (a full-screen app) is showing.
         let wanted = ReplicaController.region(for: glassTarget, screen: scr)
