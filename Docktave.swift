@@ -1192,126 +1192,231 @@ enum DockGuard {
 
 // MARK: - Playing on the Dock: the number keys are piano keys
 
-/// A piano: General MIDI keyboard sounds from macOS's own sound bank, through a small audio engine.
-/// + and − step through the sounds (the choice is remembered).
+/// A sound to play: an instrument (a family: keys, drums, guitar…) and one of its kinds.
+struct Sound: Hashable {
+    var family: Int
+    var kind: Int
+}
+
+/// The band: General MIDI sounds from macOS's own sound bank, through a small audio engine.
+/// O and P step through the instruments, [ and ] through the kinds of the current one (all remembered).
+///
+/// Every sound in use has a sampler of its own, loaded once and never changed: the one being played, and
+/// the ones the loops were recorded with (a loop keeps its sound whatever is chosen afterwards). So
+/// choosing another sound never touches a sound that is playing.
 final class Piano {
-    // One sampler per sound, each loaded once: changing the sound is only choosing another sampler, at
-    // once, with nothing to load (loading a sound takes a moment, and notes played meanwhile, by the
-    // player or by a playing loop, were lost). A note is let go on the sampler that played it.
-    // All of them go through a limiter, so the loud end of the volume never distorts.
+    struct Kind {
+        let name: String
+        let program: UInt8
+        var shift: Int = 0                 // semitones (a bass plays two octaves down, say)
+        var drums: [UInt8]? = nil          // a drum kit: the ten keys' drums (then the song's key does not matter)
+    }
+    struct Family {
+        let name: String
+        let hue: CGFloat
+        let kinds: [Kind]
+        /// A short phrase that shows the instrument off: (when, key 0…9, how long), in seconds.
+        let demo: [(Double, Int, Double)]
+    }
+
+    // kick, snare, clap, closed hat, open hat, low tom, mid tom, high tom, crash, ride
+    private static let kit: [UInt8] = [36, 38, 39, 42, 46, 45, 47, 50, 49, 51]
+    static let families: [Family] = [
+        Family(name: "Keys", hue: 0.10, kinds: [
+            Kind(name: "Grand piano", program: 0), Kind(name: "Electric piano", program: 4),
+            Kind(name: "Harpsichord", program: 6), Kind(name: "Clavinet", program: 7),
+            Kind(name: "Organ", program: 16), Kind(name: "Accordion", program: 21)],
+            demo: [(0, 0, 0.12), (0.1, 2, 0.12), (0.2, 4, 0.12), (0.3, 7, 0.5), (0.3, 4, 0.5), (0.3, 2, 0.5)]),
+        Family(name: "Drums", hue: 0.0, kinds: [
+            Kind(name: "Drum kit", program: 0, drums: kit), Kind(name: "Room kit", program: 8, drums: kit),
+            Kind(name: "Power kit", program: 16, drums: kit), Kind(name: "Electronic kit", program: 24, drums: kit),
+            Kind(name: "808", program: 25, drums: kit), Kind(name: "Jazz kit", program: 32, drums: kit),
+            Kind(name: "Brushes", program: 40, drums: kit),
+            // hand drums: bongos, congas, timbales, cowbell, tambourine, shaker
+            Kind(name: "Bongos and congas", program: 0, drums: [61, 60, 64, 63, 62, 66, 65, 56, 54, 70]),
+            // small percussion: claves, wood blocks, agogo, cabasa, guiro, triangle, whistle
+            Kind(name: "Percussion", program: 0, drums: [75, 77, 76, 68, 67, 69, 73, 81, 80, 71])],
+            demo: [(0, 0, 0.08), (0.14, 3, 0.06), (0.28, 1, 0.08), (0.42, 7, 0.06), (0.5, 6, 0.06), (0.58, 5, 0.06),
+                   (0.72, 0, 0.08), (0.72, 8, 0.3)]),
+        Family(name: "Guitar", hue: 0.07, kinds: [
+            Kind(name: "Nylon guitar", program: 24, shift: -12), Kind(name: "Steel guitar", program: 25, shift: -12),
+            Kind(name: "Electric guitar", program: 27, shift: -12), Kind(name: "Overdrive", program: 29, shift: -12),
+            Kind(name: "Harp", program: 46), Kind(name: "Banjo", program: 105, shift: -12)],
+            demo: [(0, 0, 0.6), (0.07, 2, 0.6), (0.14, 4, 0.6), (0.21, 7, 0.6), (0.28, 9, 0.6)]),
+        Family(name: "Bass", hue: 0.75, kinds: [
+            Kind(name: "Finger bass", program: 33, shift: -24), Kind(name: "Upright bass", program: 32, shift: -24),
+            Kind(name: "Slap bass", program: 36, shift: -24), Kind(name: "Synth bass", program: 38, shift: -24)],
+            demo: [(0, 0, 0.16), (0.2, 0, 0.1), (0.32, 4, 0.14), (0.48, 6, 0.1), (0.6, 7, 0.4)]),
+        Family(name: "Mallets", hue: 0.48, kinds: [
+            Kind(name: "Vibraphone", program: 11), Kind(name: "Marimba", program: 12),
+            Kind(name: "Kalimba", program: 108), Kind(name: "Steel drums", program: 114),
+            Kind(name: "Music box", program: 10), Kind(name: "Bells", program: 14)],
+            demo: [(0, 7, 0.1), (0.09, 4, 0.1), (0.18, 2, 0.1), (0.27, 4, 0.1), (0.36, 7, 0.1), (0.45, 9, 0.6)]),
+        Family(name: "Orchestra", hue: 0.33, kinds: [
+            Kind(name: "Strings", program: 48), Kind(name: "Pizzicato", program: 45),
+            Kind(name: "Violin", program: 40), Kind(name: "Cello", program: 42, shift: -12),
+            Kind(name: "Brass", program: 61), Kind(name: "Flute", program: 73, shift: 12),
+            Kind(name: "Choir", program: 52)],
+            demo: [(0, 0, 0.9), (0, 2, 0.9), (0, 4, 0.9), (0.45, 7, 0.5)]),
+        Family(name: "Synth", hue: 0.86, kinds: [
+            Kind(name: "Square lead", program: 80), Kind(name: "Saw lead", program: 81),
+            Kind(name: "Poly synth", program: 90), Kind(name: "Warm pad", program: 89),
+            Kind(name: "Crystal", program: 98)],
+            demo: [(0, 0, 0.07), (0.08, 4, 0.07), (0.16, 7, 0.07), (0.24, 4, 0.07), (0.32, 0, 0.07), (0.4, 4, 0.07),
+                   (0.48, 7, 0.07), (0.56, 9, 0.35)]),
+    ]
+
+    static func kind(_ s: Sound) -> Kind { families[s.family].kinds[s.kind] }
+
+    /// Each sound's colour (the wave through the liquid when it is chosen): its instrument's hue, a little
+    /// further round for each kind.
+    static func color(_ s: Sound) -> (CGFloat, CGFloat, CGFloat) {
+        let f = families[s.family]
+        var h = f.hue + 0.035 * CGFloat(s.kind)
+        h -= h.rounded(.down)
+        let c = NSColor(hue: h, saturation: 0.72, brightness: 1, alpha: 1).usingColorSpace(.sRGB) ?? .white
+        return (c.redComponent, c.greenComponent, c.blueComponent)
+    }
+    var color: (CGFloat, CGFloat, CGFloat) { Piano.color(current) }
+
+    /// The note a key plays with a sound: from the song's scale (moved by the sound's octave), or its drum.
+    static func note(key: Int, scale: [UInt8], sound: Sound) -> UInt8 {
+        let k = kind(sound)
+        if let d = k.drums { return d[min(max(0, key), d.count - 1)] }
+        let n = Int(scale[min(max(0, key), scale.count - 1)]) + k.shift
+        return UInt8(min(120, max(12, n)))
+    }
+
+    // the choice (remembered): the instrument, and the kind last used of each
+    private var kinds: [Int]
+    private(set) var current: Sound
+
+    private func remember() {
+        UserDefaults.standard.set(current.family, forKey: "soundFamily")
+        UserDefaults.standard.set(kinds, forKey: "soundKinds")
+    }
+    /// The next (+1) or previous (−1) kind of this instrument.
+    func stepKind(_ d: Int) {
+        let n = Piano.families[current.family].kinds.count
+        current.kind = ((current.kind + d) % n + n) % n
+        kinds[current.family] = current.kind
+        remember()
+        _ = slot(for: current)
+    }
+    /// The next (+1) or previous (−1) instrument, at the kind last used of it.
+    func stepFamily(_ d: Int) {
+        let n = Piano.families.count
+        let f = ((current.family + d) % n + n) % n
+        current = Sound(family: f, kind: kinds[f])
+        remember()
+        _ = slot(for: current)
+    }
+
+    // MARK: the engine
+
     private let engine = AVAudioEngine()
-    private var samplers: [AVAudioUnitSampler] = []
-    private var loaded: [Bool] = []
     private let mix = AVAudioMixerNode()
     private let limiter = AVAudioUnitEffect(audioComponentDescription: AudioComponentDescription(
         componentType: kAudioUnitType_Effect, componentSubType: kAudioUnitSubType_PeakLimiter,
         componentManufacturer: kAudioUnitManufacturer_Apple, componentFlags: 0, componentFlagsMask: 0))
-    private var playedOn: [UInt8: Int] = [:]
+    private final class Slot {
+        let sampler = AVAudioUnitSampler()
+        var sound: Sound?
+        var loaded = false
+    }
+    private var slots: [Slot] = []
+    private static let slotCount = 14          // the one being played, ten loops, and room to spare
     private(set) var ready = false
     private var changeObserver: NSObjectProtocol?
-    private var sampler: AVAudioUnitSampler { samplers[choice] }
-
-    /// Thirteen sounds, each clearly unlike the others (General MIDI, from macOS's own bank): grand piano,
-    /// electric piano, harpsichord, clavinet, music box, vibraphone, marimba, organ, nylon guitar, harp,
-    /// kalimba, steel drums, synth lead. (Left out, as too close to one of these: the other pianos and
-    /// electric pianos, and the celesta, close to the music box.)
-    static let programs: [UInt8] = [0, 4, 6, 7, 10, 11, 12, 16, 24, 46, 108, 114, 80]
-    /// Each sound's colour: the wave that rises through the liquid when it is chosen.
-    /// Hues spread evenly around the wheel (red left out: it means recording), and dealt so that
-    /// neighbouring sounds are far apart in colour.
-    static let colors: [(CGFloat, CGFloat, CGFloat)] = (0..<programs.count).map { i in
-        let n = programs.count
-        let k = (i * 3) % n
-        let c = NSColor(hue: (28 + CGFloat(k) * 304 / CGFloat(n)) / 360, saturation: 0.72, brightness: 1, alpha: 1)
-            .usingColorSpace(.sRGB) ?? .white
-        return (c.redComponent, c.greenComponent, c.blueComponent)
-    }
-    var color: (CGFloat, CGFloat, CGFloat) { Piano.colors[choice] }
-    private(set) var choice: Int = {
-        let d = UserDefaults.standard
-        // (Saved before 1.74 as a place in the old list of twelve: carry that sound over, or its nearest.)
-        if d.object(forKey: "pianoProgram") == nil, d.object(forKey: "pianoSound") != nil {
-            let old: [UInt8] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12]
-            let near: [UInt8: UInt8] = [1: 0, 2: 0, 3: 0, 5: 4, 8: 10]
-            let o = old[min(max(0, d.integer(forKey: "pianoSound")), old.count - 1)]
-            d.set(Int(near[o] ?? o), forKey: "pianoProgram")
-        }
-        let prog = UInt8(clamping: d.integer(forKey: "pianoProgram"))
-        return Piano.programs.firstIndex(of: prog) ?? 0
-    }()
+    /// The sounds that must stay loaded (the loops'): asked when a sampler is needed for a new sound.
+    var soundsInUse: (() -> Set<Sound>)?
+    private static let bank = URL(fileURLWithPath: "/System/Library/Components/CoreAudio.component/Contents/Resources/gs_instruments.dls")
 
     init() {
+        let d = UserDefaults.standard
+        var k = (d.array(forKey: "soundKinds") as? [Int]) ?? []
+        while k.count < Piano.families.count { k.append(0) }
+        for i in 0..<Piano.families.count { k[i] = min(max(0, k[i]), Piano.families[i].kinds.count - 1) }
+        kinds = k
+        let f = min(max(0, d.integer(forKey: "soundFamily")), Piano.families.count - 1)
+        current = Sound(family: f, kind: k[f])
+
         engine.attach(mix)
         engine.attach(limiter)
-        for _ in Piano.programs {
-            let s = AVAudioUnitSampler()
-            engine.attach(s)
-            engine.connect(s, to: mix, fromBus: 0, toBus: mix.nextAvailableInputBus, format: nil)
-            samplers.append(s)
-            loaded.append(false)
+        for _ in 0..<Piano.slotCount {
+            let s = Slot()
+            engine.attach(s.sampler)
+            engine.connect(s.sampler, to: mix, format: nil)          // (a mixer: its next free input)
+            slots.append(s)
         }
         engine.connect(mix, to: limiter, format: nil)
         engine.connect(limiter, to: engine.mainMixerNode, format: nil)
-        load(choice)
         applyVolume()
-        loadTheRest()
-        // When the output changes (headphones, another device…) the engine is reset, and the sampler loses
-        // its sound: start again and load it back.
+        _ = slot(for: current)
+        // When the output changes (headphones, another device…) the engine is reset, and the samplers lose
+        // their sounds: start again and load them back.
         changeObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange,
                                                                 object: engine, queue: .main) { [weak self] _ in
             guard let self = self, self.ready else { return }
             self.ready = false
-            self.loaded = self.loaded.map { _ in false }
-            self.load(self.choice)
             self.start()
-            self.loadTheRest()
         }
     }
 
-    private static let bank = URL(fileURLWithPath: "/System/Library/Components/CoreAudio.component/Contents/Resources/gs_instruments.dls")
-
-    /// Load one sound into its sampler (here and now).
-    private func load(_ i: Int) {
-        guard !loaded[i], FileManager.default.fileExists(atPath: Piano.bank.path) else { return }
-        try? samplers[i].loadSoundBankInstrument(at: Piano.bank, program: Piano.programs[i],
-                                                 bankMSB: 0x79, bankLSB: 0)   // (0x79: the General MIDI melodic bank)
-        loaded[i] = true
-        applyVolume(to: samplers[i])
-    }
-
-    /// The other sounds, one at a time, a moment apart, on the main thread (loading a sound from another
-    /// thread, as 1.76 did, could leave every sampler with the same sound). Nearest to the current one first.
-    private func loadTheRest() {
-        let n = Piano.programs.count
-        var order: [Int] = []
-        for d in 1...n { for s in [1, -1] { let i = ((choice + s * d) % n + n) % n; if !order.contains(i) && i != choice { order.append(i) } } }
-        for (k, i) in order.enumerated() {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3 + 0.08 * Double(k)) { [weak self] in self?.load(i) }
+    /// Load a slot's sound into its sampler (here and now, on the main thread).
+    private func load(_ slot: Slot) {
+        guard let sound = slot.sound else { return }
+        let k = Piano.kind(sound)
+        do {
+            // (0x79: the General MIDI melodic bank; 0x78: the drum kits)
+            try slot.sampler.loadSoundBankInstrument(at: Piano.bank, program: k.program,
+                                                     bankMSB: k.drums != nil ? 0x78 : 0x79, bankLSB: 0)
+            slot.loaded = true
+        } catch {
+            slot.loaded = false
+            Trace.note("sound: \(k.name) could not be loaded: \(error.localizedDescription)")
         }
+        slot.sampler.overallGain = gain
     }
 
-    /// The next (+1) or previous (−1) sound.
-    func step(_ d: Int) {
-        let n = Piano.programs.count
-        choice = ((choice + d) % n + n) % n
-        UserDefaults.standard.set(Int(Piano.programs[choice]), forKey: "pianoProgram")
-        load(choice)                 // (already loaded, normally: then nothing to do)
+    /// The sampler that holds this sound: the one that has it, or a free one, loaded with it now.
+    private func slot(for sound: Sound) -> Slot? {
+        if let s = slots.first(where: { $0.sound == sound }) {
+            if !s.loaded { load(s) }
+            return s
+        }
+        var keep = soundsInUse?() ?? []
+        keep.insert(current)
+        guard let s = slots.first(where: { $0.sound == nil }) ?? slots.first(where: { !keep.contains($0.sound!) }) else {
+            Trace.note("sound: no free sampler for \(Piano.kind(sound).name)")
+            return nil
+        }
+        s.sampler.sendController(123, withValue: 0, onChannel: 0)
+        s.sound = sound
+        s.loaded = false
+        load(s)
+        Trace.note("sound: \(Piano.families[sound.family].name) / \(Piano.kind(sound).name)\(s.loaded ? "" : " (not loaded)")")
+        return s
     }
 
     func start() {
-        guard !engine.isRunning else { ready = true; return }
-        engine.prepare()
-        ready = (try? engine.start()) != nil
+        if !engine.isRunning {
+            engine.prepare()
+            guard (try? engine.start()) != nil else { ready = false; Trace.note("sound: the engine did not start"); return }
+            // Loaded again now that the engine runs: a sound loaded before the start can be lost when the
+            // engine settles its formats (every sampler then played the same plain tone).
+            for s in slots where s.sound != nil { load(s) }
+        }
+        ready = true
     }
 
     func stop() {
-        for s in samplers { s.sendController(123, withValue: 0, onChannel: 0) }     // all notes off
-        playedOn.removeAll()
+        for s in slots { s.sampler.sendController(123, withValue: 0, onChannel: 0) }     // all notes off
         engine.stop()
         ready = false
     }
 
-    /// The piano's volume, set by hand with + and minus (remembered): 0…1 in sixteenths.
+    /// The volume, set by hand with + and minus (remembered): 0…1 in sixteenths.
     private(set) var volume: Float = {
         let v = UserDefaults.standard.object(forKey: "pianoVolume") as? Float
         return min(1, max(0, v ?? 0.7))
@@ -1333,22 +1438,19 @@ final class Piano {
     private var gain: Float { volume <= 0.001 ? -90 : min(12, -24 + 54 * volume) }
     private var push: Float { max(0, (volume - 0.66) / 0.34) * 14 }
     private func applyVolume() {
-        for s in samplers { s.overallGain = gain }
+        for s in slots { s.sampler.overallGain = gain }
         AudioUnitSetParameter(limiter.audioUnit, kLimiterParam_PreGain, kAudioUnitScope_Global, 0, push, 0)
     }
-    private func applyVolume(to s: AVAudioUnitSampler) { s.overallGain = gain }
 
-    func noteOn(_ note: UInt8, velocity: UInt8 = 96) {
-        guard ready else { return }
-        if let old = playedOn[note], old != choice { samplers[old].stopNote(note, onChannel: 0) }
+    func noteOn(_ note: UInt8, sound: Sound, velocity: UInt8 = 96) {
+        guard ready, let s = slot(for: sound) else { return }
         // louder on the loud end: the sounds' own forte layer (brighter, fuller)
         let v = min(127, Int(Float(velocity) * (0.85 + 0.45 * volume)))
-        sampler.startNote(note, withVelocity: UInt8(v), onChannel: 0)
-        playedOn[note] = choice
+        s.sampler.startNote(note, withVelocity: UInt8(v), onChannel: 0)
     }
-    func noteOff(_ note: UInt8) {
-        guard ready else { return }
-        samplers[playedOn.removeValue(forKey: note) ?? choice].stopNote(note, onChannel: 0)
+    func noteOff(_ note: UInt8, sound: Sound) {
+        guard ready, let s = slots.first(where: { $0.sound == sound }) else { return }
+        s.sampler.stopNote(note, onChannel: 0)
     }
 }
 
@@ -1396,10 +1498,18 @@ enum KeyFinder {
 final class KeyCatcher {
     /// key index 0…9 (keys 1…9, then 0), down or up
     var onKey: ((Int, Bool) -> Void)?
-    /// ] (1) or [ (−1): another sound
-    var onSound: ((Int) -> Void)?
-    /// R: start recording a loop, or stop and play it
+    /// ] (1) or [ (−1): another kind of the instrument. quiet: \ is held (no taste of the sound).
+    var onSound: ((Int, Bool) -> Void)?
+    /// P (1) or O (−1): another instrument. quiet: \ is held.
+    var onInstrument: ((Int, Bool) -> Void)?
+    /// R alone: end the recording going on (and play it)
     var onRecord: (() -> Void)?
+    /// R held, and a number (0…9: keys 1…9, then 0): record into that loop
+    var onRecordCell: ((Int) -> Void)?
+    private var recordHeld = false, quietHeld = false
+    private var chordKeys = Set<Int64>()         // numbers pressed with R: no note, and no note's end
+    private static let quietKey: Int64 = 42                                       // \ (right of ])
+    private static let instrumentKeys: [Int64: Int] = [31: -1, 35: 1]             // O and P
     /// − (−1) or + (+1): the piano's volume; pressed (true) or let go (false)
     var onVolume: ((Int, Bool) -> Void)?
     /// delete: stop (or start again) listening to the computer's sound
@@ -1443,6 +1553,9 @@ final class KeyCatcher {
         source = nil
         for code in held { if let k = KeyCatcher.digitRow[code] ?? KeyCatcher.keypad[code] { onKey?(k, false) } }
         held.removeAll()
+        chordKeys.removeAll()
+        recordHeld = false
+        quietHeld = false
     }
 
     /// While the pointer is on the Dock (and the mode is on), no key reaches the app behind: the plain
@@ -1459,6 +1572,9 @@ final class KeyCatcher {
         if type == .keyUp {
             // A key whose press we took: its release is ours too (and ends its note).
             guard held.remove(code) != nil else { return Unmanaged.passUnretained(event) }
+            if code == KeyCatcher.recordKey { recordHeld = false }
+            if code == KeyCatcher.quietKey { quietHeld = false }
+            if chordKeys.remove(code) != nil { return nil }
             if let k = digit { onKey?(k, false) }
             if let d = KeyCatcher.volumeKeys[code] { onVolume?(d, false) }
             return nil
@@ -1470,9 +1586,13 @@ final class KeyCatcher {
         held.insert(code)
         let plain = event.flags.intersection([.maskCommand, .maskControl, .maskAlternate]).isEmpty
         guard plain else { return nil }
-        if let k = digit { onKey?(k, true) }
-        else if let d = KeyCatcher.soundKeys[code] { onSound?(d) }
-        else if code == KeyCatcher.recordKey { onRecord?() }
+        if let k = digit {
+            if recordHeld { chordKeys.insert(code); onRecordCell?(k) } else { onKey?(k, true) }
+        }
+        else if let d = KeyCatcher.soundKeys[code] { onSound?(d, quietHeld) }
+        else if let d = KeyCatcher.instrumentKeys[code] { onInstrument?(d, quietHeld) }
+        else if code == KeyCatcher.quietKey { quietHeld = true }
+        else if code == KeyCatcher.recordKey { recordHeld = true; onRecord?() }
         else if let d = KeyCatcher.volumeKeys[code] { onVolume?(d, true) }
         else if code == KeyCatcher.listenKey { onListen?() }
         return nil
@@ -1573,6 +1693,10 @@ protocol SoundCloud: AnyObject {
     func sustain(at x: CGFloat, strength: CGFloat, dt: Double)
     /// Another piano sound: a short wave of its colour across the liquid.
     func colorWave(r: CGFloat, g: CGFloat, b: CGFloat)
+    /// The colour of the loop being recorded (set before recording starts).
+    func setLooperColor(r: CGFloat, g: CGFloat, b: CGFloat)
+    /// A note in a loop's colour (recorded into it, or played by it).
+    func note(at x: CGFloat, strength: CGFloat, r: CGFloat, g: CGFloat, b: CGFloat)
     /// presence: 0 hidden ... 1 full.
     func update(dt: Double, audio: AudioFrame, presence: CGFloat)
 }
@@ -1818,12 +1942,12 @@ struct U {
     float4 size;   // drawable w, h (px), outset (px), corner radius (px)
     float4 time;   // clock, presence, level, backing scale
     float4 sweep;  // start band: progress (0...1, < 0 = none), kick pulse, unused, unused
-    float4 fill;   // exit curtain: progress (0...1, < 0 = none), unused, unused, unused
+    float4 fill;   // exit curtain: progress (0...1, < 0 = none); the playing loops' colour
     float4 tint;   // looper: recording glow, loop playing, the loop's beat, unused
     float4 wave;   // a wave of colour (another piano sound, or recording): progress (< 0 = none), colour
     float4 wave1;  // (up to three at once: a new one never cuts the one before)
     float4 wave2;
-    float4 looper; // recording abandoned: progress of the red slipping away (< 0 = none)
+    float4 looper; // recording abandoned: progress of the glow slipping away (< 0 = none); the recording loop's colour
 };
 
 vertex VOut fluid_vertex(uint vid [[vertex_id]]) {
@@ -1922,13 +2046,14 @@ fragment float4 fluid_fragment(VOut in [[stage_in]], constant U& u [[buffer(0)]]
         float halo = exp(-max(edgeDist, 0.0) / reach);
         float breathe = slip >= 0.0 ? 1.0 + 0.6 * sin(3.14159 * min(1.0, slip * 1.6))
                                     : 0.62 + 0.38 * (0.5 + 0.5 * sin(t * 4.2));
-        rgb = mix(rgb, rgb * float3(1.08, 0.86, 0.84), 0.35 * recAmt);         // a little warmth
-        rgb += float3(1.0, 0.2, 0.16) * halo * breathe * 0.75 * recAmt;
+        float3 recC = u.looper.yzw;                                             // this loop's colour
+        rgb = mix(rgb, rgb * (float3(0.84) + 0.24 * recC), 0.35 * recAmt);      // a little of its warmth
+        rgb += recC * halo * breathe * 0.75 * recAmt;
     }
     if (u.tint.y > 0.001) {
         float low = exp(-max(g.y, 0.0) / (0.10 + 0.08 * u.tint.z));
         float lift = 0.32 + 0.68 * u.tint.z;
-        rgb += float3(1.0, 0.22, 0.17) * low * lift * 0.7 * u.tint.y;
+        rgb += u.fill.yzw * low * lift * 0.7 * u.tint.y;
     }
 
     // Waves of colour (another piano sound): the colour washes up through the liquid from the bottom, a
@@ -2184,7 +2309,7 @@ final class FluidView: NSView, SoundCloud {
     ///    shaken loose thins out and is gone.
     func setRecording(_ on: Bool, committed: Bool) {
         if !on && isRecording {
-            if committed { pour() } else { slipStart = state.clock; slipFrom = recGlow; shake() }
+            if committed { loopColor = looperRed; pour() } else { slipStart = state.clock; slipFrom = recGlow; shake() }
         }
         isRecording = on
         if on { slipStart = -1 }
@@ -2192,7 +2317,17 @@ final class FluidView: NSView, SoundCloud {
 
     private var scheduled: [(at: Double, run: () -> Void)] = []
     private func later(_ dt: Double, _ run: @escaping () -> Void) { scheduled.append((state.clock + dt, run)) }
-    private let looperRed = SIMD3<Float>(1.0, 0.2, 0.16)
+    /// The colour of the loop being recorded (each of the ten loops has its own; the first is red), and of
+    /// the low light of the loops playing (the last one kept).
+    private var looperRed = SIMD3<Float>(1.0, 0.2, 0.16)
+    private var loopColor = SIMD3<Float>(1.0, 0.22, 0.17)
+    func setLooperColor(r: CGFloat, g: CGFloat, b: CGFloat) { looperRed = SIMD3<Float>(Float(r), Float(g), Float(b)) }
+    func note(at x: CGFloat, strength: CGFloat, r: CGFloat, g: CGFloat, b: CGFloat) {
+        let fx = Float(min(0.98, max(0.02, x))), s = Float(strength)
+        fluid.push(x: fx, y: 0.03, radius: 2.8, vx: random(-4, 4), vy: 36 + 40 * s)
+        fluid.swirl(x: fx, y: 0.35, radius: 2.4, speed: (random(0, 1) < 0.5 ? -1 : 1) * 18 * s)
+        fluid.ink(x: fx, y: 0.08, radius: 2.6, color: SIMD3<Float>(Float(r), Float(g), Float(b)), amount: 0.32 + 0.4 * s)
+    }
 
     private func pour() {
         pourStart = state.clock
@@ -2375,7 +2510,7 @@ final class FluidView: NSView, SoundCloud {
         }
         u.sweep = SIMD4<Float>(progress, Float(state.flash[0]), 0, 0)
         let exitProgress: Float = exitStart >= 0 ? Float((state.clock - exitStart) / FluidView.exitSeconds) : -1
-        u.fill = SIMD4<Float>(exitProgress, 0, 0, 0)
+        u.fill = SIMD4<Float>(exitProgress, loopColor.x, loopColor.y, loopColor.z)
         // eased like the rest of the liquid: in a little quicker than out
         recGlow += ((isRecording ? 1 : 0) - recGlow) * min(1, Float(dt) / (isRecording ? 0.35 : 0.5))
         // (while the red is still pouring down, the loop's light waits for it to land)
@@ -2392,7 +2527,7 @@ final class FluidView: NSView, SoundCloud {
             if slip > 1 { slipStart = -1; slip = -1 }
         }
         u.tint = SIMD4<Float>(slip >= 0 ? slipFrom : recGlow, loopGlow, loopBeat, -1)
-        u.looper = SIMD4<Float>(slip, 0, 0, 0)
+        u.looper = SIMD4<Float>(slip, looperRed.x, looperRed.y, looperRed.z)
         waves.removeAll { state.clock - $0.start > FluidView.waveSeconds }
         var slots = [SIMD4<Float>](repeating: SIMD4<Float>(-1, 0, 0, 0), count: 3)
         for (i, w) in waves.prefix(3).enumerated() {
@@ -2431,6 +2566,8 @@ final class QuietCloud: NSView, SoundCloud {
     func note(at x: CGFloat, strength: CGFloat, red: Bool) {}
     func sustain(at x: CGFloat, strength: CGFloat, dt: Double) {}
     func colorWave(r: CGFloat, g: CGFloat, b: CGFloat) {}
+    func setLooperColor(r: CGFloat, g: CGFloat, b: CGFloat) {}
+    func note(at x: CGFloat, strength: CGFloat, r: CGFloat, g: CGFloat, b: CGFloat) {}
     func update(dt: Double, audio: AudioFrame, presence: CGFloat) {}
 }
 
@@ -2456,6 +2593,8 @@ final class DockTile {
     var leaving = false
     var pressed = false
     var glow: CGFloat = 0       // 0...1, fades in while the pointer is on its place in the Dock
+    var flash: CGFloat = 0      // 0...1: lit a moment in a loop's colour, when a note of that loop plays it
+    var flashColor: (CGFloat, CGFloat, CGFloat) = (1, 0.2, 0.16)
     var hops: [Double] = []     // (unused since 1.4)
     var hopHeight: CGFloat = 0
     var exitFrom: CGFloat = 0
@@ -2649,6 +2788,7 @@ class IconsView: NSView {
     private final class Parts {
         let shadow = CALayer(), icon = CALayer(), light = CALayer(), dot = CALayer(), badge = CALayer(), line = CALayer()
         var dim: CALayer?
+        var tint: CALayer?
         weak var shownIcon: NSImage?
         weak var shownShadow: NSImage?
         var badgeKey = ""
@@ -2771,7 +2911,7 @@ class IconsView: NSView {
                 p.line.opacity = Float(0.28 * t.appear * iconAlpha)
                 p.line.frame = CGRect(x: cell.midX - 0.5, y: cell.minY + 8.6, width: 1, height: max(0, cell.height - 26.7))
                 p.shadow.isHidden = true; p.icon.isHidden = true; p.light.isHidden = true
-                p.dot.isHidden = true; p.badge.isHidden = true; p.dim?.isHidden = true
+                p.dot.isHidden = true; p.badge.isHidden = true; p.dim?.isHidden = true; p.tint?.isHidden = true
                 continue
             }
             p.line.isHidden = true
@@ -2792,20 +2932,49 @@ class IconsView: NSView {
                     p.icon.contents = px
                     p.light.contents = px
                     p.dim?.mask?.contents = px
+                    p.tint?.mask?.contents = px
                     p.shownIcon = icon
                 }
                 p.icon.isHidden = false
                 p.icon.zPosition = z
                 p.icon.frame = r
                 p.icon.opacity = Float(t.appear * iconAlpha)
+                // A note of a loop plays this icon: a moment of that loop's colour, on the icon and around it.
+                if t.flash > 0.02 {
+                    let c = NSColor(srgbRed: t.flashColor.0, green: t.flashColor.1, blue: t.flashColor.2, alpha: 1).cgColor
+                    let tint: CALayer
+                    if let l = p.tint { tint = l } else {
+                        tint = CALayer()
+                        tint.compositingFilter = "plusL"
+                        let m = CALayer()
+                        m.contentsGravity = .resize
+                        m.contents = p.icon.contents
+                        tint.mask = m
+                        mainLayer.addSublayer(tint)
+                        p.tint = tint
+                    }
+                    tint.isHidden = false
+                    tint.backgroundColor = c
+                    tint.zPosition = z + 0.7
+                    tint.frame = r
+                    tint.mask?.frame = tint.bounds
+                    tint.opacity = Float(0.55 * t.flash * iconAlpha)
+                    if t.glow <= 0.01 {
+                        p.icon.shadowColor = c
+                        p.icon.shadowOpacity = Float(0.95 * t.flash)
+                    }
+                } else {
+                    p.tint?.isHidden = true
+                }
                 if t.glow > 0.01 {                       // hovered: a soft white glow, wherever it flies
+                    p.icon.shadowColor = NSColor.white.cgColor
                     p.icon.shadowOpacity = Float(0.9 * t.glow)
                     p.light.isHidden = false
                     p.light.zPosition = z + 0.5
                     p.light.frame = r
                     p.light.opacity = Float(0.16 * t.glow * iconAlpha)
                 } else {
-                    if p.icon.shadowOpacity != 0 { p.icon.shadowOpacity = 0 }
+                    if t.flash <= 0.02, p.icon.shadowOpacity != 0 { p.icon.shadowOpacity = 0 }
                     p.light.isHidden = true
                 }
                 if t.pressed {                           // the real Dock darkens a pressed icon
@@ -2828,7 +2997,7 @@ class IconsView: NSView {
                     p.dim?.isHidden = true
                 }
             } else {
-                p.icon.isHidden = true; p.light.isHidden = true; p.dim?.isHidden = true
+                p.icon.isHidden = true; p.light.isHidden = true; p.dim?.isHidden = true; p.tint?.isHidden = true
             }
             // the dot of a running app
             if t.running {
@@ -2873,6 +3042,7 @@ class IconsView: NSView {
             for (id, p) in parts where !alive.contains(id) {
                 for l in [p.shadow, p.icon, p.light, p.dot, p.badge, p.line] { l.removeFromSuperlayer() }
                 p.dim?.removeFromSuperlayer()
+                p.tint?.removeFromSuperlayer()
                 parts[id] = nil
             }
         }
@@ -3922,21 +4092,44 @@ final class ReplicaController {
         return tile(at: wp) != nil || glassRect.offsetBy(dx: 0, dy: -slide).insetBy(dx: -12, dy: -4).contains(wp)
     }
     private var keyNotes = KeyFinder.notes(tonic: 0, minor: false)   // C major pentatonic until the song's key is known
-    private var soundingNote: [Int: UInt8] = [:]
-    private var keyHits: [(at: Double, key: Int, down: Bool, red: Bool)] = []
+    private var soundingNote: [Int: (note: UInt8, sound: Sound)] = [:]
+    /// cell: the loop (0…9) a note is recorded into or played by; −1: just played.
+    private var keyHits: [(at: Double, key: Int, down: Bool, cell: Int)] = []
     private var heldKeys: [Int: Double] = [:]        // keys held (as seen: after the output delay) → since
     private var lastKeyLook: Double = 0
     private var keyKnown = false
     private var candidateKey: (tonic: Int, minor: Bool)?
-    // The looper (R): what was played while recording, played again and again. Only for this session.
-    private var recording = false
-    private var recordStart: Double = 0
-    private var recorded: [(t: Double, key: Int, down: Bool)] = []
-    private var loopEvents: [(t: Double, key: Int, down: Bool)] = []
-    private var loopLength: Double = 0
-    private var loopStart: Double = 0
-    private var loopCursor: Double = 0
-    private var loopNotes: [Int: UInt8] = [:]
+
+    // The looper: ten loops (R held and a number records into that one; R alone ends the recording and the
+    // loop plays, with the others). Each note keeps the sound it was played with. Only for this session.
+    private struct LoopHit { var t: Double; var key: Int; var down: Bool; var sound: Sound }
+    private final class LoopCell {
+        var hits: [LoopHit] = []
+        var length: Double = 0                       // 0: empty
+        var anchor: Double = 0                       // a moment its round began
+        var cursor: Double = 0
+        var notes: [Int: (note: UInt8, sound: Sound)] = [:]      // sounding now, by key
+    }
+    private let cells: [LoopCell] = (0..<10).map { _ in LoopCell() }
+    private var recordingCell: Int?
+    private var recording: Bool { recordingCell != nil }
+    private var recordStart: Double = 0              // when R + number was pressed
+    private var recordOrigin: Double = 0             // what the recorded times count from (see startRecording)
+    private var recorded: [LoopHit] = []
+    /// The first loop's length is the beat of them all: later loops last a whole number of it, and go round
+    /// in step with it (else layers drift apart).
+    private var baseLength: Double = 0
+    private var baseEpoch: Double = 0
+    private var demoToken = 0
+    /// The loops' colours: the first is red (as recording always was), then round the wheel.
+    static let cellColors: [(CGFloat, CGFloat, CGFloat)] = {
+        var out: [(CGFloat, CGFloat, CGFloat)] = [(1.0, 0.2, 0.16)]
+        for hue in [32.0, 54, 110, 160, 190, 218, 262, 298, 330] as [CGFloat] {
+            let c = NSColor(hue: hue / 360, saturation: 0.8, brightness: 1, alpha: 1).usingColorSpace(.sRGB) ?? .white
+            out.append((c.redComponent, c.greenComponent, c.blueComponent))
+        }
+        return out
+    }()
     // the volume keys, held: the volume keeps moving smoothly (not in steps)
     private var volumeHold = 0
     private var volumeHoldSince: Double = 0
@@ -4433,8 +4626,8 @@ final class ReplicaController {
         volumeHold = 0
         heldKeys.removeAll()
         stopLoop()
-        recording = false
-        recorded.removeAll()
+        demoToken += 1
+        for n in soundingNote.values { piano.noteOff(n.note, sound: n.sound) }
         piano.stop()
         for t in tiles { t.hold = 0 }
         soundingNote.removeAll()
@@ -4492,7 +4685,16 @@ final class ReplicaController {
     private func beginActive(now: Double) {
         Trace.step("animation begins")
         keys.onKey = { [weak self] key, down in self?.played(key, down: down) }
-        keys.onRecord = { [weak self] in self?.toggleRecording() }
+        keys.onRecord = { [weak self] in self?.finishRecording() }
+        keys.onRecordCell = { [weak self] cell in self?.startRecording(cell) }
+        piano.soundsInUse = { [weak self] in
+            guard let self = self else { return [] }
+            var used = Set<Sound>()
+            for c in self.cells { for h in c.hits { used.insert(h.sound) } }
+            for h in self.recorded { used.insert(h.sound) }
+            for n in self.soundingNote.values { used.insert(n.sound) }
+            return used
+        }
         listening = true
         volumeBar.resetListening()
         keys.onListen = { [weak self] in
@@ -4514,16 +4716,26 @@ final class ReplicaController {
             self.volumeBar.show(self.piano.volume, pushedPast: before == self.piano.volume ? d : 0)
             // (no sample note: the player hears the new volume on the next key they play)
         }
-        keys.onSound = { [weak self] d in
+        // [ and ]: another kind of this instrument; O and P: another instrument. Each shows itself off for a
+        // moment (a note or two; a whole little phrase for a new instrument), unless \ is held: then quietly.
+        keys.onSound = { [weak self] d, quiet in
             guard let self = self else { return }
             self.wakePiano()
-            self.piano.step(d)
+            self.piano.stepKind(d)
             let c = self.piano.color
             self.aura?.colorWave(r: c.0, g: c.1, b: c.2)
-            // a little taste of the new sound: the middle key
-            self.piano.noteOn(self.keyNotes[4], velocity: 80)
-            let n = self.keyNotes[4]
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in self?.piano.noteOff(n) }
+            if !quiet {
+                let drums = Piano.kind(self.piano.current).drums != nil
+                self.playDemo(drums ? [(0, 0, 0.08), (0.13, 1, 0.08), (0.26, 3, 0.06)] : [(0, 4, 0.42)])
+            }
+        }
+        keys.onInstrument = { [weak self] d, quiet in
+            guard let self = self else { return }
+            self.wakePiano()
+            self.piano.stepFamily(d)
+            let c = self.piano.color
+            self.aura?.colorWave(r: c.0, g: c.1, b: c.2)
+            if !quiet { self.playDemo(Piano.families[self.piano.current.family].demo) }
         }
         keys.shouldCatch = { [weak self] in
             guard let self = self else { return false }
@@ -4809,102 +5021,161 @@ final class ReplicaController {
         }
     }
 
-    private func played(_ key: Int, down: Bool) {
+    /// record: false for the short phrases that show an instrument off (never part of a loop).
+    private func played(_ key: Int, down: Bool, record: Bool = true) {
         guard key >= 0, key < 10 else { return }
         if down { wakePiano() }
-        if recording { recorded.append((t: CACurrentMediaTime() - recordStart, key: key, down: down)) }
+        let now = CACurrentMediaTime()
+        let cell = record ? (recordingCell ?? -1) : -1
         if down {
-            if let old = soundingNote[key] { piano.noteOff(old) }
-            let note = keyNotes[key]
-            piano.noteOn(note)
-            soundingNote[key] = note
-            keyHits.append((at: CACurrentMediaTime() + syncSeconds, key: key, down: true, red: recording))
-        } else if let note = soundingNote.removeValue(forKey: key) {
-            piano.noteOff(note)
-            keyHits.append((at: CACurrentMediaTime() + syncSeconds, key: key, down: false, red: recording))
+            if let old = soundingNote[key] { piano.noteOff(old.note, sound: old.sound) }
+            let sound = piano.current
+            let note = Piano.note(key: key, scale: keyNotes, sound: sound)
+            if cell >= 0 { recorded.append(LoopHit(t: now - recordOrigin, key: key, down: true, sound: sound)) }
+            piano.noteOn(note, sound: sound)
+            soundingNote[key] = (note, sound)
+            keyHits.append((at: now + syncSeconds, key: key, down: true, cell: cell))
+        } else if let old = soundingNote.removeValue(forKey: key) {
+            if cell >= 0 { recorded.append(LoopHit(t: now - recordOrigin, key: key, down: false, sound: old.sound)) }
+            piano.noteOff(old.note, sound: old.sound)
+            keyHits.append((at: now + syncSeconds, key: key, down: false, cell: cell))
+        }
+    }
+
+    /// A short phrase on the keys (the icons jump with it): how a new instrument or kind sounds.
+    private func playDemo(_ phrase: [(Double, Int, Double)]) {
+        demoToken += 1
+        let token = demoToken
+        for (at, key, length) in phrase {
+            DispatchQueue.main.asyncAfter(deadline: .now() + at) { [weak self] in
+                guard let self = self, self.demoToken == token, self.phase == .active else { return }
+                self.played(key, down: true, record: false)
+                DispatchQueue.main.asyncAfter(deadline: .now() + length) { [weak self] in
+                    guard let self = self, self.phase == .active else { return }
+                    self.played(key, down: false, record: false)
+                }
+            }
         }
     }
 
     // MARK: the looper
 
-    /// R: the first press starts recording (the liquid turns red; a loop already playing stops); the second
-    /// ends it, and what was played comes back in a loop, until a new one is recorded.
-    private func toggleRecording() {
+    private var anyLoop: Bool { cells.contains { $0.length > 0 } }
+
+    /// R held and a number: record into that loop. What was in it is gone from this moment (so R + number
+    /// and R again, with nothing played, clears it). The other loops go on playing.
+    private func startRecording(_ index: Int) {
+        guard index >= 0, index < cells.count else { return }
+        if recording { finishRecording() }
         let now = CACurrentMediaTime()
-        if !recording {
-            stopLoop()                                       // (R twice, quickly: clears the loop)
-            aura?.setLooping(false)
-            recording = true
-            recordStart = now
-            recorded.removeAll()
-            aura?.setRecording(true)
-            return
-        }
-        recording = false
-        let length = now - recordStart
+        let cell = cells[index]
+        release(cell, index)
+        cell.hits.removeAll()
+        cell.length = 0
+        if !anyLoop { baseLength = 0 }
+        recordingCell = index
+        recordStart = now
+        // With other loops playing, this one counts from the start of the round they are in, so it goes
+        // round in step with them.
+        recordOrigin = baseLength > 0 ? baseEpoch + ((now - baseEpoch) / baseLength).rounded(.down) * baseLength : now
+        recorded.removeAll()
+        let c = ReplicaController.cellColors[index]
+        aura?.setLooperColor(r: c.0, g: c.1, b: c.2)
+        aura?.setRecording(true)
+    }
+
+    /// R alone: the recording ends, and what was played goes round with the other loops.
+    private func finishRecording() {
+        guard let index = recordingCell else { return }
+        let now = CACurrentMediaTime()
+        recordingCell = nil
         var events = recorded
         recorded.removeAll()
-        guard length > 0.25, events.contains(where: { $0.down }) else {
-            aura?.setRecording(false, committed: false)     // nothing recorded: the red slips away
+        guard now - recordStart > 0.25, events.contains(where: { $0.down }) else {
+            aura?.setRecording(false, committed: false)     // nothing recorded: the glow slips away
+            aura?.setLooping(anyLoop)
             return
         }
-        aura?.setRecording(false, committed: true)          // kept: the red pours down into the loop's light
+        let cell = cells[index]
+        var length: Double
+        if baseLength > 0 {
+            // a whole number of the first loop's rounds (ending a touch late does not add an empty round)
+            let rounds = max(1, ((now - recordOrigin) / baseLength - 0.12).rounded(.up))
+            length = rounds * baseLength
+            cell.anchor = recordOrigin
+        } else {
+            length = now - recordStart
+            baseLength = length
+            baseEpoch = now
+            cell.anchor = now
+        }
         // Notes still held when recording stopped end with the loop.
-        var open = Set<Int>()
-        for e in events { if e.down { open.insert(e.key) } else { open.remove(e.key) } }
-        for k in open { events.append((t: length - 0.01, key: k, down: false)) }
-        loopEvents = events.sorted { $0.t < $1.t }
-        loopLength = length
-        loopStart = now
-        loopCursor = 0
+        var open: [Int: Sound] = [:]
+        for e in events { if e.down { open[e.key] = e.sound } else { open[e.key] = nil } }
+        for (k, snd) in open { events.append(LoopHit(t: length - 0.01, key: k, down: false, sound: snd)) }
+        for i in events.indices { events[i].t = min(max(0, events[i].t), length - 0.005) }
+        cell.hits = events.sorted { $0.t < $1.t }
+        cell.length = length
+        cell.cursor = now >= cell.anchor ? (now - cell.anchor).truncatingRemainder(dividingBy: length) : 0
+        aura?.setRecording(false, committed: true)          // kept: its colour pours down into the loops' light
         aura?.setLooping(true)
     }
 
     private func stopLoop() {
-        releaseLoopNotes()
-        loopEvents.removeAll()
-        loopLength = 0
+        for (i, cell) in cells.enumerated() {
+            release(cell, i)
+            cell.hits.removeAll()
+            cell.length = 0
+        }
+        recordingCell = nil
+        recorded.removeAll()
+        baseLength = 0
     }
 
-    /// Plays the loop's notes as time passes (and makes their icons jump, like keys pressed).
+    /// Plays the loops' notes as time passes (and makes their icons jump, like keys pressed).
     private func runLoop(now: Double) {
-        // (A frame's time can be a hair earlier than the moment R was pressed: a negative position looked
-        // like the loop going round, and fired all of its notes at once.)
-        guard loopLength > 0, now >= loopStart else { return }
-        let pos = (now - loopStart).truncatingRemainder(dividingBy: loopLength)
-        func fire(_ a: Double, _ b: Double) {
-            for e in loopEvents where e.t > a && e.t <= b { loopNote(e.key, down: e.down) }
+        var first = true
+        for (i, cell) in cells.enumerated() where cell.length > 0 {
+            // (A frame's time can be a hair earlier than the loop's start: a negative position would look
+            // like the loop going round, and fire all of its notes at once.)
+            guard now >= cell.anchor else { continue }
+            let pos = (now - cell.anchor).truncatingRemainder(dividingBy: cell.length)
+            func fire(_ a: Double, _ b: Double) {
+                for e in cell.hits where e.t > a && e.t <= b { loopNote(cell, i, e) }
+            }
+            if pos >= cell.cursor {
+                fire(cell.cursor, pos)
+            } else {                                             // went round
+                fire(cell.cursor, cell.length)
+                release(cell, i)
+                if first { aura?.loopCameRound() }               // the loops' light brightens on the beat
+                fire(-1, pos)
+            }
+            cell.cursor = pos
+            first = false
         }
-        if pos >= loopCursor {
-            fire(loopCursor, pos)
-        } else {                                             // went round
-            fire(loopCursor, loopLength)
-            releaseLoopNotes()
-            aura?.loopCameRound()                            // the loop's light brightens on its start
-            fire(-1, pos)
-        }
-        loopCursor = pos
     }
 
-    /// Every loop note still sounding: silenced, and its icons let go (else they would float forever).
-    private func releaseLoopNotes() {
-        for (key, n) in loopNotes {
-            piano.noteOff(n)
-            keyHits.append((at: CACurrentMediaTime() + syncSeconds, key: key, down: false, red: true))
+    /// Every note of a loop still sounding: silenced, and its icons let go (else they would float forever).
+    private func release(_ cell: LoopCell, _ index: Int) {
+        for (key, n) in cell.notes {
+            piano.noteOff(n.note, sound: n.sound)
+            keyHits.append((at: CACurrentMediaTime() + syncSeconds, key: key, down: false, cell: index))
         }
-        loopNotes.removeAll()
+        cell.notes.removeAll()
     }
 
-    private func loopNote(_ key: Int, down: Bool) {
-        if down {
-            if let old = loopNotes[key] { piano.noteOff(old) }
-            let note = keyNotes[key]
-            piano.noteOn(note)
-            loopNotes[key] = note
-            keyHits.append((at: CACurrentMediaTime() + syncSeconds, key: key, down: true, red: true))
-        } else if let note = loopNotes.removeValue(forKey: key) {
-            piano.noteOff(note)
-            keyHits.append((at: CACurrentMediaTime() + syncSeconds, key: key, down: false, red: true))
+    private func loopNote(_ cell: LoopCell, _ index: Int, _ e: LoopHit) {
+        if e.down {
+            if let old = cell.notes[e.key] { piano.noteOff(old.note, sound: old.sound) }
+            // (the note is chosen now, from the song's key as it is now: the loops follow the music)
+            let note = Piano.note(key: e.key, scale: keyNotes, sound: e.sound)
+            piano.noteOn(note, sound: e.sound)
+            cell.notes[e.key] = (note, e.sound)
+            keyHits.append((at: CACurrentMediaTime() + syncSeconds, key: e.key, down: true, cell: index))
+        } else if let old = cell.notes.removeValue(forKey: e.key) {
+            piano.noteOff(old.note, sound: old.sound)
+            keyHits.append((at: CACurrentMediaTime() + syncSeconds, key: e.key, down: false, cell: index))
         }
     }
 
@@ -4973,7 +5244,15 @@ final class ReplicaController {
             }
             let xs = group.map { icons.restRect($0).midX }
             let x = ((xs.min() ?? 0) + (xs.max() ?? 0)) / 2
-            aura?.note(at: (x - glassRect.minX) / max(1, glassRect.width), strength: 0.55, red: hit.red)
+            let fx = (x - glassRect.minX) / max(1, glassRect.width)
+            if hit.cell >= 0 {
+                // a note of a loop: the liquid's plume, and a moment of light on its icons, in the loop's colour
+                let c = ReplicaController.cellColors[min(hit.cell, ReplicaController.cellColors.count - 1)]
+                aura?.note(at: fx, strength: 0.55, r: c.0, g: c.1, b: c.2)
+                for t in group { t.flash = 1; t.flashColor = c }
+            } else {
+                aura?.note(at: fx, strength: 0.55, red: false)
+            }
         }
     }
 
@@ -5218,6 +5497,8 @@ final class ReplicaController {
         // A clicked icon glows for a moment.
         let kg = CGFloat(exp(-dt / 0.25))
         for t in tiles where t.glow > 0 { t.glow = t.glow > 0.01 ? t.glow * kg : 0 }
+        let kf = CGFloat(exp(-dt / 0.16))
+        for t in tiles where t.flash > 0 { t.flash = t.flash > 0.02 ? t.flash * kf : 0 }
         // The sharp strip below the glass: kept only while the real Dock may still be sliding down through it.
         if let st = strip {
             if startedWithAutohide && realDockShowing && phase != .leaving { stripHoldUntil = max(stripHoldUntil, now + 0.6) }
