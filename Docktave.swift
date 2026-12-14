@@ -1191,22 +1191,32 @@ final class Piano {
     private(set) var ready = false
     private var changeObserver: NSObjectProtocol?
 
-    /// Grand, bright, electric grand, honky-tonk, two electric pianos, harpsichord, clavinet, celesta,
-    /// music box, vibraphone, marimba.
-    static let programs: [UInt8] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12]
+    /// Seven sounds, each clearly unlike the others: grand piano, electric piano, harpsichord, clavinet,
+    /// music box, vibraphone, marimba. (Left out, as too close to one of these: bright piano, electric grand,
+    /// honky-tonk and the second electric piano, close to the grand or the first; celesta, close to the music box.)
+    static let programs: [UInt8] = [0, 4, 6, 7, 10, 11, 12]
     /// Each sound's colour: the wave that rises through the liquid when it is chosen.
-    /// Twelve hues spread evenly around the wheel (red left out: it means recording), and dealt so that
+    /// Hues spread evenly around the wheel (red left out: it means recording), and dealt so that
     /// neighbouring sounds are far apart in colour.
-    static let colors: [(CGFloat, CGFloat, CGFloat)] = (0..<12).map { i in
-        let k = (i * 5) % 12
-        let c = NSColor(hue: (28 + CGFloat(k) * 27.5) / 360, saturation: 0.72, brightness: 1, alpha: 1)
+    static let colors: [(CGFloat, CGFloat, CGFloat)] = (0..<programs.count).map { i in
+        let n = programs.count
+        let k = (i * 3) % n
+        let c = NSColor(hue: (28 + CGFloat(k) * 304 / CGFloat(n)) / 360, saturation: 0.72, brightness: 1, alpha: 1)
             .usingColorSpace(.sRGB) ?? .white
         return (c.redComponent, c.greenComponent, c.blueComponent)
     }
     var color: (CGFloat, CGFloat, CGFloat) { Piano.colors[choice] }
     private(set) var choice: Int = {
-        let v = UserDefaults.standard.integer(forKey: "pianoSound")
-        return min(max(0, v), Piano.programs.count - 1)
+        let d = UserDefaults.standard
+        // (Saved before 1.74 as a place in the old list of twelve: carry that sound over, or its nearest.)
+        if d.object(forKey: "pianoProgram") == nil, d.object(forKey: "pianoSound") != nil {
+            let old: [UInt8] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12]
+            let near: [UInt8: UInt8] = [1: 0, 2: 0, 3: 0, 5: 4, 8: 10]
+            let o = old[min(max(0, d.integer(forKey: "pianoSound")), old.count - 1)]
+            d.set(Int(near[o] ?? o), forKey: "pianoProgram")
+        }
+        let prog = UInt8(clamping: d.integer(forKey: "pianoProgram"))
+        return Piano.programs.firstIndex(of: prog) ?? 0
     }()
 
     init() {
@@ -1236,7 +1246,7 @@ final class Piano {
     func step(_ d: Int) {
         let n = Piano.programs.count
         choice = ((choice + d) % n + n) % n
-        UserDefaults.standard.set(choice, forKey: "pianoSound")
+        UserDefaults.standard.set(Int(Piano.programs[choice]), forKey: "pianoProgram")
         sampler.sendController(123, withValue: 0, onChannel: 0)
         loadSound()
     }
