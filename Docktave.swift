@@ -1207,7 +1207,6 @@ final class Piano {
         componentType: kAudioUnitType_Effect, componentSubType: kAudioUnitSubType_PeakLimiter,
         componentManufacturer: kAudioUnitManufacturer_Apple, componentFlags: 0, componentFlagsMask: 0))
     private var playedOn: [UInt8: Int] = [:]
-    private let loader = DispatchQueue(label: "docktave.piano-sounds", qos: .utility)
     private(set) var ready = false
     private var changeObserver: NSObjectProtocol?
     private var sampler: AVAudioUnitSampler { samplers[choice] }
@@ -1255,6 +1254,7 @@ final class Piano {
         engine.connect(limiter, to: engine.mainMixerNode, format: nil)
         load(choice)
         applyVolume()
+        loadTheRest()
         // When the output changes (headphones, another device…) the engine is reset, and the sampler loses
         // its sound: start again and load it back.
         changeObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange,
@@ -1264,6 +1264,7 @@ final class Piano {
             self.loaded = self.loaded.map { _ in false }
             self.load(self.choice)
             self.start()
+            self.loadTheRest()
         }
     }
 
@@ -1278,20 +1279,14 @@ final class Piano {
         applyVolume(to: samplers[i])
     }
 
-    /// The other sounds, in the background, nearest to the current one first (the next ones asked for).
+    /// The other sounds, one at a time, a moment apart, on the main thread (loading a sound from another
+    /// thread, as 1.76 did, could leave every sampler with the same sound). Nearest to the current one first.
     private func loadTheRest() {
         let n = Piano.programs.count
         var order: [Int] = []
         for d in 1...n { for s in [1, -1] { let i = ((choice + s * d) % n + n) % n; if !order.contains(i) && i != choice { order.append(i) } } }
-        for i in order {
-            loader.async { [weak self] in
-                guard let self = self else { return }
-                var need = false
-                DispatchQueue.main.sync { need = !self.loaded[i] }
-                guard need else { return }
-                try? self.samplers[i].loadSoundBankInstrument(at: Piano.bank, program: Piano.programs[i], bankMSB: 0x79, bankLSB: 0)
-                DispatchQueue.main.async { self.loaded[i] = true; self.applyVolume(to: self.samplers[i]) }
-            }
+        for (k, i) in order.enumerated() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3 + 0.08 * Double(k)) { [weak self] in self?.load(i) }
         }
     }
 
@@ -1307,7 +1302,6 @@ final class Piano {
         guard !engine.isRunning else { ready = true; return }
         engine.prepare()
         ready = (try? engine.start()) != nil
-        if ready { loadTheRest() }
     }
 
     func stop() {
@@ -1333,17 +1327,23 @@ final class Piano {
         UserDefaults.standard.set(volume, forKey: "pianoVolume")
         applyVolume()
     }
-    /// The gain for the volume: even steps in loudness from quiet (−28 dB) to loud (+12 dB, the sampler's
-    /// most; the limiter keeps it clean). Off at zero. (Before 1.76 most of the bar was too quiet to matter,
-    /// and the top not loud enough.)
-    private var gain: Float { volume <= 0.001 ? -90 : -28 + 40 * volume }
-    private func applyVolume() { for s in samplers { s.overallGain = gain } }
+    /// The gain for the volume: even steps in loudness from quiet (−24 dB) to the sampler's most (+12 dB),
+    /// and over the top third the limiter pushes it further (up to +14 dB more, held under full scale: as
+    /// loud and dense as the Mac's output allows, without distortion). Off at zero.
+    private var gain: Float { volume <= 0.001 ? -90 : min(12, -24 + 54 * volume) }
+    private var push: Float { max(0, (volume - 0.66) / 0.34) * 14 }
+    private func applyVolume() {
+        for s in samplers { s.overallGain = gain }
+        AudioUnitSetParameter(limiter.audioUnit, kLimiterParam_PreGain, kAudioUnitScope_Global, 0, push, 0)
+    }
     private func applyVolume(to s: AVAudioUnitSampler) { s.overallGain = gain }
 
     func noteOn(_ note: UInt8, velocity: UInt8 = 96) {
         guard ready else { return }
         if let old = playedOn[note], old != choice { samplers[old].stopNote(note, onChannel: 0) }
-        sampler.startNote(note, withVelocity: velocity, onChannel: 0)
+        // louder on the loud end: the sounds' own forte layer (brighter, fuller)
+        let v = min(127, Int(Float(velocity) * (0.85 + 0.45 * volume)))
+        sampler.startNote(note, withVelocity: UInt8(v), onChannel: 0)
         playedOn[note] = choice
     }
     func noteOff(_ note: UInt8) {
