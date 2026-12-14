@@ -1508,6 +1508,7 @@ final class KeyCatcher {
     var onRecordCell: ((Int) -> Void)?
     private var recordHeld = false, quietHeld = false
     private var recordDownAt: Double = 0, recordChord = false
+    private var lastDigit: (code: Int64, key: Int, at: Double)?
     /// How long R has been held alone (no number with it), or nil.
     var recordHeldAlone: Double? { recordHeld && !recordChord ? CACurrentMediaTime() - recordDownAt : nil }
     private var chordKeys = Set<Int64>()         // numbers pressed with R: no note, and no note's end
@@ -1590,12 +1591,26 @@ final class KeyCatcher {
         let plain = event.flags.intersection([.maskCommand, .maskControl, .maskAlternate]).isEmpty
         guard plain else { return nil }
         if let k = digit {
-            if recordHeld { chordKeys.insert(code); recordChord = true; onRecordCell?(k) } else { onKey?(k, true) }
+            // With R held, the first number chooses the loop to record. Any number after it, R still down,
+            // is already playing (people start playing before they have let go of R): a note, not another loop.
+            if recordHeld && !recordChord { chordKeys.insert(code); recordChord = true; onRecordCell?(k) }
+            else { lastDigit = (code, k, CACurrentMediaTime()); onKey?(k, true) }
         }
         else if let d = KeyCatcher.soundKeys[code] { onSound?(d, quietHeld) }
         else if let d = KeyCatcher.instrumentKeys[code] { onInstrument?(d, quietHeld) }
         else if code == KeyCatcher.quietKey { quietHeld = true }
-        else if code == KeyCatcher.recordKey { recordHeld = true; recordChord = false; recordDownAt = CACurrentMediaTime(); onRecord?() }
+        else if code == KeyCatcher.recordKey {
+            recordHeld = true; recordChord = false; recordDownAt = CACurrentMediaTime()
+            onRecord?()
+            // The two keys pressed together, the number a hair first: still R + number (its note is taken back).
+            if let l = lastDigit, held.contains(l.code), recordDownAt - l.at < 0.12 {
+                onKey?(l.key, false)
+                chordKeys.insert(l.code)
+                recordChord = true
+                onRecordCell?(l.key)
+            }
+            lastDigit = nil
+        }
         else if let d = KeyCatcher.volumeKeys[code] { onVolume?(d, true) }
         else if code == KeyCatcher.listenKey { onListen?() }
         return nil
@@ -5130,7 +5145,15 @@ final class ReplicaController {
         recordStart = now
         // With other loops playing, this one counts from the start of the round they are in, so it goes
         // round in step with them.
-        recordOrigin = baseLength > 0 ? baseEpoch + ((now - baseEpoch) / baseLength).rounded(.down) * baseLength : now
+        // (Pressed in the last part of a round, it is the next round that is meant: the nearest start, not the
+        // one behind. Otherwise the loop began with a round of silence.)
+        if baseLength > 0 {
+            let rounds = (now - baseEpoch) / baseLength
+            let whole = rounds.rounded(.down)
+            recordOrigin = baseEpoch + (rounds - whole > 0.6 ? whole + 1 : whole) * baseLength
+        } else {
+            recordOrigin = now
+        }
         recorded.removeAll()
         let c = ReplicaController.cellColors[index]
         aura?.setLooperColor(r: c.0, g: c.1, b: c.2)
@@ -5145,6 +5168,7 @@ final class ReplicaController {
         var events = recorded
         recorded.removeAll()
         guard now - recordStart > 0.25, events.contains(where: { $0.down }) else {
+            Trace.note(String(format: "loop %d: nothing kept (%.2f s, %d notes)", index + 1, now - recordStart, events.filter { $0.down }.count))
             aura?.setRecording(false, committed: false)     // nothing recorded: the glow slips away
             aura?.setLooping(anyLoop)
             return
@@ -5152,9 +5176,18 @@ final class ReplicaController {
         let cell = cells[index]
         var length: Double
         if baseLength > 0 {
-            // a whole number of the first loop's rounds (ending a touch late does not add an empty round)
-            let rounds = max(1, ((now - recordOrigin) / baseLength - 0.12).rounded(.up))
-            length = rounds * baseLength
+            // A whole number of the first loop's rounds, fitted to what was played: it begins with the round
+            // of its first note (no rounds of silence before it), and lasts to the round of its last note,
+            // or to the nearest round's end to where R was pressed, whichever is later.
+            let downs = events.filter { $0.down }.map { $0.t }
+            let lead = max(0, (((downs.min() ?? 0) + 0.1 * baseLength) / baseLength).rounded(.down))
+            if lead > 0 {
+                recordOrigin += lead * baseLength
+                for i in events.indices { events[i].t -= lead * baseLength }
+            }
+            let toLastNote = ((((downs.max() ?? 0) - lead * baseLength) + 0.02) / baseLength).rounded(.up)
+            let toPress = ((now - recordOrigin) / baseLength).rounded()
+            length = max(1, toLastNote, toPress) * baseLength
             cell.anchor = recordOrigin
         } else {
             length = now - recordStart
@@ -5170,6 +5203,8 @@ final class ReplicaController {
         cell.hits = events.sorted { $0.t < $1.t }
         cell.length = length
         cell.cursor = now >= cell.anchor ? (now - cell.anchor).truncatingRemainder(dividingBy: length) : 0
+        Trace.note(String(format: "loop %d: kept, %.2f s (%.0f rounds of %.2f), %d notes", index + 1, length,
+                          length / max(0.001, baseLength), baseLength, cell.hits.filter { $0.down }.count))
         aura?.setRecording(false, committed: true)          // kept: its colour pours down into the loops' light
         aura?.setLooping(true)
     }
