@@ -628,7 +628,13 @@ final class BeatAnalyzer {
     private let binBand: [Int]
     private let specBin: [Int]
     private let binPitch: [Int]                 // pitch class of each bin (-1: outside 200 Hz - 2.5 kHz)
-    private var chroma = [Double](repeating: 0, count: 12)
+    /// (Kept across restarts of the sound tap, which happen when the piano wakes: the song's key is not
+    /// forgotten and found again from nothing.)
+    private static var chroma = [Double](repeating: 0, count: 12)
+    private var chroma: [Double] {
+        get { BeatAnalyzer.chroma }
+        set { BeatAnalyzer.chroma = newValue }
+    }
 
     private var previousBands = [Double](repeating: 0, count: 12)
     private var energy = [Double](repeating: 0, count: 12)
@@ -896,7 +902,10 @@ final class BeatAnalyzer {
                 total += m
             }
             if total > 0 {
-                for c in 0..<12 { chroma[c] += (frameChroma[c] / total - chroma[c]) * 0.0017 }
+                // ~4 s of memory: long enough for a key, short enough to follow a new song
+                var ch = chroma
+                for c in 0..<12 { ch[c] += (frameChroma[c] / total - ch[c]) * 0.0025 }
+                chroma = ch
             }
         }
 
@@ -1186,10 +1195,22 @@ enum DockGuard {
 /// A piano: General MIDI keyboard sounds from macOS's own sound bank, through a small audio engine.
 /// + and − step through the sounds (the choice is remembered).
 final class Piano {
+    // One sampler per sound, each loaded once: changing the sound is only choosing another sampler, at
+    // once, with nothing to load (loading a sound takes a moment, and notes played meanwhile, by the
+    // player or by a playing loop, were lost). A note is let go on the sampler that played it.
+    // All of them go through a limiter, so the loud end of the volume never distorts.
     private let engine = AVAudioEngine()
-    private let sampler = AVAudioUnitSampler()
+    private var samplers: [AVAudioUnitSampler] = []
+    private var loaded: [Bool] = []
+    private let mix = AVAudioMixerNode()
+    private let limiter = AVAudioUnitEffect(audioComponentDescription: AudioComponentDescription(
+        componentType: kAudioUnitType_Effect, componentSubType: kAudioUnitSubType_PeakLimiter,
+        componentManufacturer: kAudioUnitManufacturer_Apple, componentFlags: 0, componentFlagsMask: 0))
+    private var playedOn: [UInt8: Int] = [:]
+    private let loader = DispatchQueue(label: "docktave.piano-sounds", qos: .utility)
     private(set) var ready = false
     private var changeObserver: NSObjectProtocol?
+    private var sampler: AVAudioUnitSampler { samplers[choice] }
 
     /// Thirteen sounds, each clearly unlike the others (General MIDI, from macOS's own bank): grand piano,
     /// electric piano, harpsichord, clavinet, music box, vibraphone, marimba, organ, nylon guitar, harp,
@@ -1221,9 +1242,18 @@ final class Piano {
     }()
 
     init() {
-        engine.attach(sampler)
-        engine.connect(sampler, to: engine.mainMixerNode, format: nil)
-        loadSound()
+        engine.attach(mix)
+        engine.attach(limiter)
+        for _ in Piano.programs {
+            let s = AVAudioUnitSampler()
+            engine.attach(s)
+            engine.connect(s, to: mix, fromBus: 0, toBus: mix.nextAvailableInputBus, format: nil)
+            samplers.append(s)
+            loaded.append(false)
+        }
+        engine.connect(mix, to: limiter, format: nil)
+        engine.connect(limiter, to: engine.mainMixerNode, format: nil)
+        load(choice)
         applyVolume()
         // When the output changes (headphones, another device…) the engine is reset, and the sampler loses
         // its sound: start again and load it back.
@@ -1231,16 +1261,38 @@ final class Piano {
                                                                 object: engine, queue: .main) { [weak self] _ in
             guard let self = self, self.ready else { return }
             self.ready = false
-            self.loadSound()
+            self.loaded = self.loaded.map { _ in false }
+            self.load(self.choice)
             self.start()
         }
     }
 
-    private func loadSound() {
-        let bank = URL(fileURLWithPath: "/System/Library/Components/CoreAudio.component/Contents/Resources/gs_instruments.dls")
-        guard FileManager.default.fileExists(atPath: bank.path) else { return }
-        try? sampler.loadSoundBankInstrument(at: bank, program: Piano.programs[choice],
-                                             bankMSB: 0x79, bankLSB: 0)   // (0x79: the General MIDI melodic bank)
+    private static let bank = URL(fileURLWithPath: "/System/Library/Components/CoreAudio.component/Contents/Resources/gs_instruments.dls")
+
+    /// Load one sound into its sampler (here and now).
+    private func load(_ i: Int) {
+        guard !loaded[i], FileManager.default.fileExists(atPath: Piano.bank.path) else { return }
+        try? samplers[i].loadSoundBankInstrument(at: Piano.bank, program: Piano.programs[i],
+                                                 bankMSB: 0x79, bankLSB: 0)   // (0x79: the General MIDI melodic bank)
+        loaded[i] = true
+        applyVolume(to: samplers[i])
+    }
+
+    /// The other sounds, in the background, nearest to the current one first (the next ones asked for).
+    private func loadTheRest() {
+        let n = Piano.programs.count
+        var order: [Int] = []
+        for d in 1...n { for s in [1, -1] { let i = ((choice + s * d) % n + n) % n; if !order.contains(i) && i != choice { order.append(i) } } }
+        for i in order {
+            loader.async { [weak self] in
+                guard let self = self else { return }
+                var need = false
+                DispatchQueue.main.sync { need = !self.loaded[i] }
+                guard need else { return }
+                try? self.samplers[i].loadSoundBankInstrument(at: Piano.bank, program: Piano.programs[i], bankMSB: 0x79, bankLSB: 0)
+                DispatchQueue.main.async { self.loaded[i] = true; self.applyVolume(to: self.samplers[i]) }
+            }
+        }
     }
 
     /// The next (+1) or previous (−1) sound.
@@ -1248,18 +1300,19 @@ final class Piano {
         let n = Piano.programs.count
         choice = ((choice + d) % n + n) % n
         UserDefaults.standard.set(Int(Piano.programs[choice]), forKey: "pianoProgram")
-        sampler.sendController(123, withValue: 0, onChannel: 0)
-        loadSound()
+        load(choice)                 // (already loaded, normally: then nothing to do)
     }
 
     func start() {
         guard !engine.isRunning else { ready = true; return }
         engine.prepare()
         ready = (try? engine.start()) != nil
+        if ready { loadTheRest() }
     }
 
     func stop() {
-        sampler.sendController(123, withValue: 0, onChannel: 0)     // all notes off
+        for s in samplers { s.sendController(123, withValue: 0, onChannel: 0) }     // all notes off
+        playedOn.removeAll()
         engine.stop()
         ready = false
     }
@@ -1280,13 +1333,23 @@ final class Piano {
         UserDefaults.standard.set(volume, forKey: "pianoVolume")
         applyVolume()
     }
-    private func applyVolume() {
-        // a gentle curve: equal steps sound like equal steps
-        sampler.overallGain = volume <= 0.001 ? -90 : 20 * log10(volume * volume) + 2
-    }
+    /// The gain for the volume: even steps in loudness from quiet (−28 dB) to loud (+12 dB, the sampler's
+    /// most; the limiter keeps it clean). Off at zero. (Before 1.76 most of the bar was too quiet to matter,
+    /// and the top not loud enough.)
+    private var gain: Float { volume <= 0.001 ? -90 : -28 + 40 * volume }
+    private func applyVolume() { for s in samplers { s.overallGain = gain } }
+    private func applyVolume(to s: AVAudioUnitSampler) { s.overallGain = gain }
 
-    func noteOn(_ note: UInt8, velocity: UInt8 = 96) { if ready { sampler.startNote(note, withVelocity: velocity, onChannel: 0) } }
-    func noteOff(_ note: UInt8) { if ready { sampler.stopNote(note, onChannel: 0) } }
+    func noteOn(_ note: UInt8, velocity: UInt8 = 96) {
+        guard ready else { return }
+        if let old = playedOn[note], old != choice { samplers[old].stopNote(note, onChannel: 0) }
+        sampler.startNote(note, withVelocity: velocity, onChannel: 0)
+        playedOn[note] = choice
+    }
+    func noteOff(_ note: UInt8) {
+        guard ready else { return }
+        samplers[playedOn.removeValue(forKey: note) ?? choice].stopNote(note, onChannel: 0)
+    }
 }
 
 /// The song's key, from its pitch-class profile (Krumhansl–Kessler), or nil while unsure.
@@ -1302,15 +1365,21 @@ enum KeyFinder {
             for i in 0..<12 { n += (a[i] - ma) * (b[i] - mb); da += (a[i] - ma) * (a[i] - ma); db += (b[i] - mb) * (b[i] - mb) }
             return n / max(1e-9, sqrt(da * db))
         }
-        var best = (score: -2.0, tonic: 0, minor: false), second = -2.0
+        var all: [(score: Double, tonic: Int, minor: Bool)] = []
         for tonic in 0..<12 {
             for (isMinor, profile) in [(false, major), (true, minor)] {
                 let rotated = (0..<12).map { profile[($0 - tonic + 12) % 12] }
-                let c = corr(chroma, rotated)
-                if c > best.score { second = best.score; best = (score: c, tonic: tonic, minor: isMinor) } else if c > second { second = c }
+                all.append((corr(chroma, rotated), tonic, isMinor))
             }
         }
-        return best.score > 0.45 && best.score - second > 0.02 ? (best.tonic, best.minor) : nil
+        all.sort { $0.score > $1.score }
+        let best = all[0], second = all[1]
+        guard best.score > 0.4 else { return nil }
+        // A major key and its relative minor (C major, A minor) use the very same notes: when those two are
+        // the closest, the notes are known for sure even if which of them is the tonic is not.
+        let relative = best.minor != second.minor &&
+            (best.minor ? (best.tonic + 3) % 12 == second.tonic : (best.tonic + 9) % 12 == second.tonic)
+        return relative || best.score - second.score > 0.015 ? (best.tonic, best.minor) : nil
     }
 
     /// Ten notes (keys 1…9, 0) up the song's scale from its tonic near middle C: do re mi fa sol la ti do re mi
@@ -2896,7 +2965,8 @@ final class NameBubble: NSView {
 /// delete shows it too, with a round ear badge beside it: the ear is crossed out when the listening stops
 /// and the line draws back when it starts again.
 final class VolumeBar: NSView {
-    static let capsuleWidth: CGFloat = 168
+    static let capsuleWidth: CGFloat = 236
+    static let height: CGFloat = 40
     private let earShown = true                             // the ear is always beside the bar, as it is now
     private var listening = true
     private var slash: CGFloat = 0, slashV: CGFloat = 0     // 0 ear on … 1 crossed out
@@ -2951,7 +3021,7 @@ final class VolumeBar: NSView {
         // the rubber band: the capsule lengthens a touch toward the pushed end, and thins
         let sx = 1 + 0.06 * max(0, stretch), sy = 1 - 0.12 * max(0, stretch)
         var r = NSRect(x: 0, y: 0, width: VolumeBar.capsuleWidth, height: bounds.height).insetBy(dx: 1, dy: 1)
-        if earShown { drawEar(NSRect(x: VolumeBar.capsuleWidth + 6, y: 0, width: bounds.height, height: bounds.height)) }
+        if earShown { drawEar(NSRect(x: VolumeBar.capsuleWidth + 8, y: 0, width: bounds.height, height: bounds.height)) }
         let w = r.width * sx, h = r.height * sy
         r = NSRect(x: stretchSide > 0 ? r.minX : r.maxX - w, y: r.midY - h / 2, width: w, height: h)
         let capsule = NSBezierPath(roundedRect: r, xRadius: r.height / 2, yRadius: r.height / 2)
@@ -2959,14 +3029,14 @@ final class VolumeBar: NSView {
         NSColor(white: 1, alpha: 0.14).setStroke(); capsule.lineWidth = 0.75; capsule.stroke()
         let name = target <= 0.001 ? "speaker.slash.fill" : target < 0.34 ? "speaker.wave.1.fill"
                  : target < 0.67 ? "speaker.wave.2.fill" : "speaker.wave.3.fill"
-        let iconBox = NSRect(x: r.minX + 9, y: r.midY - 7, width: 20, height: 14)
+        let iconBox = NSRect(x: r.minX + 13, y: r.midY - 9, width: 27, height: 18)
         if let sym = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 11, weight: .semibold).applying(.init(paletteColors: [.white]))) {
+            .withSymbolConfiguration(.init(pointSize: 15, weight: .semibold).applying(.init(paletteColors: [.white]))) {
             let sz = sym.size
             sym.draw(in: NSRect(x: iconBox.minX, y: iconBox.midY - sz.height / 2, width: sz.width, height: sz.height))
         }
-        let th = 5 + 2.5 * thick
-        let track = NSRect(x: iconBox.maxX + 4, y: r.midY - th / 2, width: r.maxX - 12 - (iconBox.maxX + 4), height: th)
+        let th = 7 + 3 * thick
+        let track = NSRect(x: iconBox.maxX + 6, y: r.midY - th / 2, width: r.maxX - 16 - (iconBox.maxX + 6), height: th)
         NSColor(white: 1, alpha: 0.22).setFill()
         NSBezierPath(roundedRect: track, xRadius: th / 2, yRadius: th / 2).fill()
         let v = min(1, max(0, value))
@@ -2987,7 +3057,7 @@ final class VolumeBar: NSView {
         NSColor(white: 1, alpha: 0.14).setStroke(); circle.lineWidth = 0.75; circle.stroke()
         let s = min(1, max(0, slash))
         if let sym = NSImage(systemSymbolName: "ear.fill", accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 12 * k, weight: .semibold)
+            .withSymbolConfiguration(.init(pointSize: 16 * k, weight: .semibold)
                 .applying(.init(paletteColors: [NSColor(white: 1, alpha: 1 - 0.5 * s)]))) {
             let sz = sym.size
             sym.draw(in: NSRect(x: c.midX - sz.width / 2, y: c.midY - sz.height / 2, width: sz.width, height: sz.height))
@@ -3786,7 +3856,7 @@ final class ReplicaController {
     private var aura: (NSView & SoundCloud)?
     private let icons = IconsView()
     private let labels = NameLabelView()
-    private let volumeBar = VolumeBar(frame: NSRect(x: 0, y: 0, width: VolumeBar.capsuleWidth + 6 + 30, height: 30))
+    private let volumeBar = VolumeBar(frame: NSRect(x: 0, y: 0, width: VolumeBar.capsuleWidth + 8 + VolumeBar.height, height: VolumeBar.height))
     private var link: CADisplayLink?
     private var screen: NSScreen?
 
@@ -3856,6 +3926,8 @@ final class ReplicaController {
     private var keyHits: [(at: Double, key: Int, down: Bool, red: Bool)] = []
     private var heldKeys: [Int: Double] = [:]        // keys held (as seen: after the output delay) → since
     private var lastKeyLook: Double = 0
+    private var keyKnown = false
+    private var candidateKey: (tonic: Int, minor: Bool)?
     // The looper (R): what was played while recording, played again and again. Only for this session.
     private var recording = false
     private var recordStart: Double = 0
@@ -4907,9 +4979,20 @@ final class ReplicaController {
 
     /// Follow the song's key, so whatever is played on the Dock fits the music.
     private func followKey(now: Double, sound: AudioFrame) {
-        guard now - lastKeyLook > 2 else { return }
+        guard now - lastKeyLook > 1 else { return }
         lastKeyLook = now
-        if let k = KeyFinder.find(sound.chroma) { keyNotes = KeyFinder.notes(tonic: k.tonic, minor: k.minor) }
+        guard let k = KeyFinder.find(sound.chroma) else { return }
+        // The first key found is used at once; a change of key only once it is heard twice in a row (a second
+        // apart), so a passing chord never moves the scale under the player's fingers.
+        let notes = KeyFinder.notes(tonic: k.tonic, minor: k.minor)
+        if !keyKnown || (candidateKey?.tonic == k.tonic && candidateKey?.minor == k.minor) {
+            if notes != keyNotes { Trace.note("piano key: \(k.tonic) \(k.minor ? "minor" : "major")") }
+            keyNotes = notes
+            keyKnown = true
+            candidateKey = nil
+        } else if notes != keyNotes {
+            candidateKey = k
+        }
     }
 
     private func clicked(at screenPoint: NSPoint) {
