@@ -1507,6 +1507,9 @@ final class KeyCatcher {
     /// R held, and a number (0…9: keys 1…9, then 0): record into that loop
     var onRecordCell: ((Int) -> Void)?
     private var recordHeld = false, quietHeld = false
+    private var recordDownAt: Double = 0, recordChord = false
+    /// How long R has been held alone (no number with it), or nil.
+    var recordHeldAlone: Double? { recordHeld && !recordChord ? CACurrentMediaTime() - recordDownAt : nil }
     private var chordKeys = Set<Int64>()         // numbers pressed with R: no note, and no note's end
     private static let quietKey: Int64 = 42                                       // \ (right of ])
     private static let instrumentKeys: [Int64: Int] = [31: -1, 35: 1]             // O and P
@@ -1587,12 +1590,12 @@ final class KeyCatcher {
         let plain = event.flags.intersection([.maskCommand, .maskControl, .maskAlternate]).isEmpty
         guard plain else { return nil }
         if let k = digit {
-            if recordHeld { chordKeys.insert(code); onRecordCell?(k) } else { onKey?(k, true) }
+            if recordHeld { chordKeys.insert(code); recordChord = true; onRecordCell?(k) } else { onKey?(k, true) }
         }
         else if let d = KeyCatcher.soundKeys[code] { onSound?(d, quietHeld) }
         else if let d = KeyCatcher.instrumentKeys[code] { onInstrument?(d, quietHeld) }
         else if code == KeyCatcher.quietKey { quietHeld = true }
-        else if code == KeyCatcher.recordKey { recordHeld = true; onRecord?() }
+        else if code == KeyCatcher.recordKey { recordHeld = true; recordChord = false; recordDownAt = CACurrentMediaTime(); onRecord?() }
         else if let d = KeyCatcher.volumeKeys[code] { onVolume?(d, true) }
         else if code == KeyCatcher.listenKey { onListen?() }
         return nil
@@ -4716,26 +4719,24 @@ final class ReplicaController {
             self.volumeBar.show(self.piano.volume, pushedPast: before == self.piano.volume ? d : 0)
             // (no sample note: the player hears the new volume on the next key they play)
         }
-        // [ and ]: another kind of this instrument; O and P: another instrument. Each shows itself off for a
-        // moment (a note or two; a whole little phrase for a new instrument), unless \ is held: then quietly.
-        keys.onSound = { [weak self] d, quiet in
+        // [ and ]: another kind of this instrument; O and P: another instrument. Only a wave of its colour
+        // shows the change. With the backslash key held it is also heard: a note or two for a kind (sound
+        // only), a little phrase on the icons for an instrument.
+        keys.onSound = { [weak self] d, show in
             guard let self = self else { return }
             self.wakePiano()
             self.piano.stepKind(d)
             let c = self.piano.color
             self.aura?.colorWave(r: c.0, g: c.1, b: c.2)
-            if !quiet {
-                let drums = Piano.kind(self.piano.current).drums != nil
-                self.playDemo(drums ? [(0, 0, 0.08), (0.13, 1, 0.08), (0.26, 3, 0.06)] : [(0, 4, 0.42)])
-            }
+            if show { self.taste() }
         }
-        keys.onInstrument = { [weak self] d, quiet in
+        keys.onInstrument = { [weak self] d, show in
             guard let self = self else { return }
             self.wakePiano()
             self.piano.stepFamily(d)
             let c = self.piano.color
             self.aura?.colorWave(r: c.0, g: c.1, b: c.2)
-            if !quiet { self.playDemo(Piano.families[self.piano.current.family].demo) }
+            if show { self.playDemo(Piano.families[self.piano.current.family].demo) }
         }
         keys.shouldCatch = { [weak self] in
             guard let self = self else { return false }
@@ -5055,6 +5056,58 @@ final class ReplicaController {
                     self.played(key, down: false, record: false)
                 }
             }
+        }
+    }
+
+    /// How the sound just chosen sounds: a note (two drums for a kit), heard only, the icons stay as they are.
+    /// (A breath after the change: a sampler that has just loaded its sound can miss a note sent at once.)
+    private func taste() {
+        demoToken += 1
+        let token = demoToken
+        let sound = piano.current
+        let keys: [(Double, Int, Double)] = Piano.kind(sound).drums != nil ? [(0.07, 0, 0.1), (0.22, 1, 0.1)] : [(0.07, 4, 0.45)]
+        for (at, key, length) in keys {
+            let note = Piano.note(key: key, scale: keyNotes, sound: sound)
+            DispatchQueue.main.asyncAfter(deadline: .now() + at) { [weak self] in
+                guard let self = self, self.demoToken == token, self.phase == .active else { return }
+                self.piano.noteOn(note, sound: sound, velocity: 84)
+                DispatchQueue.main.asyncAfter(deadline: .now() + length) { [weak self] in self?.piano.noteOff(note, sound: sound) }
+            }
+        }
+    }
+
+    // MARK: clearing every loop (R held)
+
+    private var resetDone = false
+    private var resetLift: CGFloat = 0
+
+    /// R held alone: the icons rise, gently, to one low line, growing brighter; held to the end, a flash, every
+    /// loop is gone, and they come down. Let go before, and nothing happens.
+    private func resetGesture(dt: Double) {
+        let held = keys.recordHeldAlone
+        if held == nil { resetDone = false }
+        var p: CGFloat = 0
+        if let h = held, !resetDone { p = min(1, max(0, CGFloat((h - 0.3) / 1.0))) }
+        resetLift += (p - resetLift) * CGFloat(min(1, dt * (p > resetLift ? 14 : 9)))
+        guard resetLift > 0.004 else { resetLift = 0; return }
+        let e = resetLift * resetLift * (3 - 2 * resetLift)
+        let line = min(34, cellH * 0.42)
+        let pull = CGFloat(min(1, dt * 16))
+        for t in tiles where t.jumpable {
+            // drawn to the line, the more the longer R is held (their own dance fades out under it)
+            t.y += (line - t.y) * e * pull
+            t.vy *= 1 - e
+            t.hold = 0
+            t.flash = max(t.flash, 0.75 * e)
+            t.flashColor = (1, 1, 1)
+        }
+        if p >= 1, !resetDone {
+            resetDone = true
+            stopLoop()
+            aura?.setRecording(false, committed: false)
+            aura?.setLooping(false)
+            aura?.colorWave(r: 1, g: 1, b: 1)
+            for t in tiles where t.jumpable { t.flash = 1; t.flashColor = (1, 1, 1); t.vy = 90 }
         }
     }
 
@@ -5419,6 +5472,7 @@ final class ReplicaController {
             meterEnv = sound.env
             meterSpec = sound.spec
             stepPhysics(now: now, dt: dt, landing: false, sound: sound)
+            resetGesture(dt: dt)
         case .landing:
             cloudTarget = 1                          // the liquid plays its exit (drains) while the icons land
             stepPhysics(now: now, dt: dt, landing: true, sound: sound)
