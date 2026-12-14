@@ -1191,10 +1191,11 @@ final class Piano {
     private(set) var ready = false
     private var changeObserver: NSObjectProtocol?
 
-    /// Seven sounds, each clearly unlike the others: grand piano, electric piano, harpsichord, clavinet,
-    /// music box, vibraphone, marimba. (Left out, as too close to one of these: bright piano, electric grand,
-    /// honky-tonk and the second electric piano, close to the grand or the first; celesta, close to the music box.)
-    static let programs: [UInt8] = [0, 4, 6, 7, 10, 11, 12]
+    /// Thirteen sounds, each clearly unlike the others (General MIDI, from macOS's own bank): grand piano,
+    /// electric piano, harpsichord, clavinet, music box, vibraphone, marimba, organ, nylon guitar, harp,
+    /// kalimba, steel drums, synth lead. (Left out, as too close to one of these: the other pianos and
+    /// electric pianos, and the celesta, close to the music box.)
+    static let programs: [UInt8] = [0, 4, 6, 7, 10, 11, 12, 16, 24, 46, 108, 114, 80]
     /// Each sound's colour: the wave that rises through the liquid when it is chosen.
     /// Hues spread evenly around the wheel (red left out: it means recording), and dealt so that
     /// neighbouring sounds are far apart in colour.
