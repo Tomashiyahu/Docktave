@@ -6298,13 +6298,7 @@ enum Updates {
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
-    private let menu: NSMenu = {
-        // The whole menu a fifth bigger than the system's (easier to read, and room for the How to).
-        let m = NSMenu()
-        m.font = MenuRow.font
-        m.minimumWidth = 250
-        return m
-    }()
+    private let menu = NSMenu()
     private let replica = ReplicaController()
     private var icon: MenuBarIcon!
 
@@ -6577,11 +6571,11 @@ final class MenuRow: NSView {
     var enabled = true { didSet { needsDisplay = true } }
     private var hot = false { didSet { needsDisplay = true } }
 
-    static let font = NSFont.menuFont(ofSize: 15.5)          // the system's 13, a fifth bigger
+    static let font = NSFont.menuFont(ofSize: 0)
 
     init(title: String) {
         self.title = title
-        super.init(frame: NSRect(x: 0, y: 0, width: 100, height: 28))
+        super.init(frame: NSRect(x: 0, y: 0, width: 100, height: 24))
         autoresizingMask = [.width]
     }
     required init?(coder: NSCoder) { fatalError() }
@@ -6609,11 +6603,11 @@ final class MenuRow: NSView {
         let str = title as NSString
         let ts = str.size(withAttributes: attrs)
         // (the menu keeps a column for check marks: "Open at Login" has one)
-        str.draw(at: NSPoint(x: 24, y: (bounds.height - ts.height) / 2), withAttributes: attrs)
+        str.draw(at: NSPoint(x: 22, y: (bounds.height - ts.height) / 2), withAttributes: attrs)
         guard chevron else { return }
         let name = open ? "chevron.up" : "chevron.down"
         if let ch = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 12, weight: .semibold).applying(.init(paletteColors: [hot ? .white : .secondaryLabelColor]))) {
+            .withSymbolConfiguration(.init(pointSize: 10, weight: .semibold).applying(.init(paletteColors: [hot ? .white : .secondaryLabelColor]))) {
             let sz = ch.size
             ch.draw(in: NSRect(x: bounds.width - 18 - sz.width, y: (bounds.height - sz.height) / 2, width: sz.width, height: sz.height))
         }
@@ -6674,7 +6668,7 @@ final class HowToAnimation: NSView {
     private var start = CACurrentMediaTime()
     static let period = 5.2
     static let calm = 4.3                            // a moment of the loop when all is at rest
-    static let fullHeight: CGFloat = 254             // (a 150 x 156 box at 1.56, and the separator)
+    static let fullHeight: CGFloat = 300             // (a 150 x 222 box at 1.3, and the separator)
     static let separatorRoom: CGFloat = 11           // its own separator line on top (no separate item: no jump)
     private var unfoldFrom: CGFloat = 0, unfoldTo: CGFloat = 0, unfoldStart: Double = 0
     private var unfoldDone: (() -> Void)?
@@ -6770,13 +6764,13 @@ final class HowToAnimation: NSView {
     private var drawnWidth: CGFloat = 200            // the width the menu gives the view (it stretches it)
     /// The box's scale: fitted to the full (piano) height, and the same in both heights.
     private var boxScale: CGFloat {
-        min(drawnWidth / 150, (HowToAnimation.fullHeight - HowToAnimation.separatorRoom) / 156)
+        min(drawnWidth / 150, (HowToAnimation.fullHeight - HowToAnimation.separatorRoom) / 222)
     }
-    /// The loop alone ends a little under the hand (box y −21 of −70); the piano scene needs the whole box.
+    /// The loop alone ends a little under the hand (box y −21 of −136); the piano scene needs the whole box.
     private var compactHeight: CGFloat {
         let s = boxScale
         let fh = HowToAnimation.fullHeight - HowToAnimation.separatorRoom
-        return HowToAnimation.fullHeight - max(0, (fh - 156 * s) / 2) - 49 * s
+        return HowToAnimation.fullHeight - max(0, (fh - 222 * s) / 2) - 115 * s
     }
     private var layoutHeight: CGFloat {
         let e = pianoOpen * pianoOpen * (3 - 2 * pianoOpen)
@@ -6997,15 +6991,15 @@ final class HowToAnimation: NSView {
         let top = bounds.height
         NSColor.separatorColor.withAlphaComponent(reveal).setFill()
         NSRect(x: 10, y: top - HowToAnimation.separatorRoom / 2 - 0.5, width: bounds.width - 20, height: 1).fill()
-        // A 150 x 156 box (y from -70 to 86: just room above the highest hop, and below the keys room for the
+        // A 150 x 222 box (y from -136 to 86: just room above the highest hop, and below the keys room for the
         // piano button in the corner), fitted under it and revealed from the top.
         drawnWidth = bounds.width
         let full = NSSize(width: bounds.width, height: HowToAnimation.fullHeight - HowToAnimation.separatorRoom)
         let s = boxScale
         let box = NSAffineTransform()
-        box.translateX(by: (full.width - 150 * s) / 2, yBy: top - HowToAnimation.separatorRoom - full.height + (full.height - 156 * s) / 2)
+        box.translateX(by: (full.width - 150 * s) / 2, yBy: top - HowToAnimation.separatorRoom - full.height + (full.height - 222 * s) / 2)
         box.scale(by: s)
-        box.translateX(by: 0, yBy: 70)
+        box.translateX(by: 0, yBy: 136)
         let ink = NSColor.labelColor.withAlphaComponent(0.85 * reveal)
         let lw: CGFloat = 1.3
         func boxed(_ p: NSBezierPath) -> NSBezierPath { p.transform(using: box as AffineTransform); return p }
@@ -7174,36 +7168,35 @@ final class HowToAnimation: NSView {
                    press: i == moment.pressedDigit ? moment.digitPress : 0)
         }
         if rowAlpha > 0.01 {
-            // Four rows under the number keys, a little apart from them. On the left the looper and the
-            // listening: R with a number, R, R held, delete. On the right the sound: + and minus, [ and ],
-            // O and P, and the backslash that lets a change be heard. Each row: its keys, then what they do.
-            // The right column ends as far from the edge as the left one starts; if the two do not fit side
-            // by side, the captions are set a touch smaller, never over a key.
+            // The keys, as a list under the number keys: one line each, its keys and then what they do, the
+            // captions all starting on one line (easy to run the eye down), set larger than before. First the
+            // looper and the listening, then, after a small gap, the sound. The list sits in the middle.
             typealias Row = (keys: [(String, CGFloat)], text: String)
-            let left: [Row] = [([("R", 11), ("1\u{2013}0", 19)], "record a loop"),
-                               ([("R", 11)], "end recording"),
-                               ([("R", 11)], "hold: clear loops"),
-                               ([("\u{232B}", 11)], "pause listen")]
-            let right: [Row] = [([("+", 11), ("\u{2212}", 11)], "volume"),
-                                ([("[", 11), ("]", 11)], "sound"),
-                                ([("O", 11), ("P", 11)], "instrument"),
-                                ([("\\", 11)], "hold: hear it")]
-            func keysWidth(_ r: Row) -> CGFloat { r.keys.reduce(CGFloat(0)) { $0 + $1.1 } + 2 * CGFloat(r.keys.count - 1) + 4 }
-            func width(_ rows: [Row], _ f: CGFloat) -> CGFloat { rows.map { keysWidth($0) + captionWidth($0.text) * f }.max() ?? 0 }
-            var f: CGFloat = 1
-            while f > 0.6 && width(left, f) + width(right, f) + 8 > 150 - 2 * 12 { f -= 0.04 }
-            captionScale = f
-            let x0: CGFloat = 150 - 12 - width(right, f)
-            for (column, x) in [(left, CGFloat(12)), (right, x0)] {
-                for (i, row) in column.enumerated() {
-                    let y: CGFloat = 2 - 17 * CGFloat(i)               // (keys 11 high, 6 apart)
+            let groups: [[Row]] = [
+                [([("R", 11), ("1\u{2013}0", 19)], "record a loop"),
+                 ([("R", 11)], "end recording"),
+                 ([("R", 11)], "hold: clear loops"),
+                 ([("\u{232B}", 11)], "pause listening")],
+                [([("+", 11), ("\u{2212}", 11)], "volume"),
+                 ([("[", 11), ("]", 11)], "sound"),
+                 ([("O", 11), ("P", 11)], "instrument"),
+                 ([("\\", 11)], "hold: hear the change")]]
+            captionScale = 1.24                                        // (7.2 against the old 5.8)
+            let keysRoom: CGFloat = 11 + 2 + 19 + 5                    // the widest set of keys, and a gap
+            let widest = groups.joined().map { captionWidth($0.text) * captionScale }.max() ?? 0
+            let x = max(8, (150 - keysRoom - widest) / 2)
+            var y: CGFloat = 2
+            for group in groups {
+                for row in group {
                     var kx = x
                     for (label, w) in row.keys {
                         keycap(NSRect(x: kx, y: y, width: w, height: 11), label, alpha: rowAlpha, press: 0)
                         kx += w + 2
                     }
-                    caption(row.text, at: kx + 2, y: y + 5.5, alpha: rowAlpha)
+                    caption(row.text, at: x + keysRoom, y: y + 5.5, alpha: rowAlpha)
+                    y -= 16
                 }
+                y -= 6
             }
         }
 
