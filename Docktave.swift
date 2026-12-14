@@ -2559,49 +2559,209 @@ class IconsView: NSView {
                       width: size, height: size)
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        // Static shadows: the icon's silhouette stays on the Dock while the icon is in the air.
-        for t in tiles where t.y > 0.5 && !t.isSeparator {
-            guard let sh = t.shadow else { continue }
-            let alpha = min(1, t.y / 8) * Physics.shadowAlpha * t.appear
-            sh.draw(in: restRect(t), from: .zero, operation: .sourceOver, fraction: alpha * iconAlpha)
+    // MARK: drawing, by layers
+    //
+    // Every icon, shadow, dot and badge is a layer of its own, moved and squashed by the window server (the
+    // graphics card). Nothing is painted again from frame to frame: only places and sizes change. (Painting
+    // the whole strip of the screen anew for every frame, as before, held the dance at about 75 frames a
+    // second on a 120 Hz screen.)
+
+    private final class Parts {
+        let shadow = CALayer(), icon = CALayer(), light = CALayer(), dot = CALayer(), badge = CALayer(), line = CALayer()
+        var dim: CALayer?
+        weak var shownIcon: NSImage?
+        weak var shownShadow: NSImage?
+        var badgeKey = ""
+        var badgeSize = CGSize.zero
+    }
+    private var parts: [ObjectIdentifier: Parts] = [:]
+    private let shadowsLayer = CALayer(), mainLayer = CALayer()
+    private var layersReady = false
+
+    private func makeParts(scale: CGFloat) -> Parts {
+        let p = Parts()
+        for l in [p.shadow, p.icon, p.light, p.dot, p.badge, p.line] {
+            l.contentsGravity = .resize
+            l.contentsScale = scale
+            l.actions = ["position": NSNull(), "bounds": NSNull(), "opacity": NSNull(), "contents": NSNull(),
+                         "hidden": NSNull(), "shadowOpacity": NSNull(), "zPosition": NSNull()]
         }
-        for t in tiles {
+        p.icon.shadowColor = NSColor.white.cgColor
+        p.icon.shadowOffset = .zero
+        p.icon.shadowRadius = 9
+        p.icon.shadowOpacity = 0
+        p.light.compositingFilter = "plusL"
+        p.light.isHidden = true
+        p.dot.backgroundColor = NSColor.white.cgColor
+        p.dot.cornerRadius = 2
+        p.line.backgroundColor = NSColor.white.cgColor
+        shadowsLayer.addSublayer(p.shadow)
+        for l in [p.icon, p.light, p.dot, p.badge, p.line] { mainLayer.addSublayer(l) }
+        return p
+    }
+
+    /// A badge: a count (the red pill) or, for an app handed over from another device, that device's sign
+    /// in a white circle (the Dock reports it as a symbol's name, like "com.apple.iphone-14-pro-1").
+    static func deviceSymbol(_ badge: String) -> String? {
+        let b = badge.lowercased()
+        guard b.count > 6, b.contains("."), b.rangeOfCharacter(from: .letters) != nil else { return nil }
+        if b.contains("ipad") { return "ipad" }
+        if b.contains("watch") { return "applewatch" }
+        if b.contains("iphone") { return "iphone" }
+        if b.contains("macbook") || b.contains("laptop") { return "laptopcomputer" }
+        if b.contains("mac") || b.contains("desktop") { return "desktopcomputer" }
+        if b.contains("vision") { return "visionpro" }
+        return "iphone"
+    }
+
+    /// Paint into a bitmap of exactly the screen's pixels.
+    private static func raster(_ size: CGSize, scale: CGFloat, _ paint: (NSRect) -> Void) -> CGImage? {
+        let w = max(1, Int((size.width * scale).rounded(.up))), h = max(1, Int((size.height * scale).rounded(.up)))
+        guard let cg = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                 space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        cg.scaleBy(x: scale, y: scale)
+        let old = NSGraphicsContext.current
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: cg, flipped: false)
+        paint(NSRect(origin: .zero, size: size))
+        NSGraphicsContext.current = old
+        return cg.makeImage()
+    }
+
+    /// The image's best version for this many points on this screen.
+    private static func pixels(of image: NSImage, points: CGFloat, scale: CGFloat) -> CGImage? {
+        var r = CGRect(x: 0, y: 0, width: points * scale, height: points * scale)
+        return image.cgImage(forProposedRect: &r, context: nil, hints: nil)
+    }
+
+    private func badgeImage(_ text: String, d0: CGFloat, scale: CGFloat) -> (CGImage?, CGSize) {
+        if let symbol = IconsView.deviceSymbol(text) {
+            let size = CGSize(width: d0, height: d0)
+            let img = IconsView.raster(size, scale: scale) { r in
+                NSColor.white.setFill()
+                NSBezierPath(ovalIn: r.insetBy(dx: 0.5, dy: 0.5)).fill()
+                if let sym = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+                    .withSymbolConfiguration(.init(pointSize: d0 * 0.56, weight: .medium)
+                        .applying(.init(paletteColors: [NSColor(white: 0.2, alpha: 1)]))) {
+                    let s = sym.size
+                    sym.draw(in: NSRect(x: r.midX - s.width / 2, y: r.midY - s.height / 2, width: s.width, height: s.height))
+                }
+            }
+            return (img, size)
+        }
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: d0 * Metrics.badgeFontSize / Metrics.badgeDiameter, weight: .medium),
+            .foregroundColor: NSColor.white
+        ]
+        let str = text as NSString
+        let ts = str.size(withAttributes: attrs)
+        let size = CGSize(width: max(d0, ts.width + d0 * 0.36), height: d0)
+        let img = IconsView.raster(size, scale: scale) { r in
+            NSColor(srgbRed: 1.0, green: 0.27, blue: 0.23, alpha: 1).setFill()
+            NSBezierPath(roundedRect: r, xRadius: d0 / 2, yRadius: d0 / 2).fill()
+            str.draw(at: NSPoint(x: r.midX - ts.width / 2, y: r.midY - ts.height / 2), withAttributes: attrs)
+        }
+        return (img, size)
+    }
+
+    /// Put every layer where its tile is now. Called once a frame.
+    func render() {
+        wantsLayer = true
+        guard let host = layer else { return }
+        let scale = window?.backingScaleFactor ?? 2
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if !layersReady {
+            layersReady = true
+            host.addSublayer(shadowsLayer)
+            host.addSublayer(mainLayer)
+        }
+        shadowsLayer.frame = bounds
+        mainLayer.frame = bounds
+        var alive = Set<ObjectIdentifier>()
+        for (i, t) in tiles.enumerated() {
+            let id = ObjectIdentifier(t)
+            alive.insert(id)
+            let p: Parts
+            if let q = parts[id] { p = q } else { p = makeParts(scale: scale); parts[id] = p }
+            let z = CGFloat(i) * 4
             let cell = cellRect(t)
             if t.isSeparator {
-                NSColor.white.withAlphaComponent(0.28 * t.appear * iconAlpha).setFill()
-                NSRect(x: cell.midX - 0.5, y: cell.minY + 8.6, width: 1, height: cell.height - 26.7).fill()
+                p.line.isHidden = false
+                p.line.zPosition = z
+                p.line.opacity = Float(0.28 * t.appear * iconAlpha)
+                p.line.frame = CGRect(x: cell.midX - 0.5, y: cell.minY + 8.6, width: 1, height: max(0, cell.height - 26.7))
+                p.shadow.isHidden = true; p.icon.isHidden = true; p.light.isHidden = true
+                p.dot.isHidden = true; p.badge.isHidden = true; p.dim?.isHidden = true
                 continue
             }
+            p.line.isHidden = true
+            // the shadow: the icon's silhouette stays on the Dock while the icon is in the air
+            if t.y > 0.5, let sh = t.shadow {
+                if p.shownShadow !== sh { p.shadow.contents = IconsView.pixels(of: sh, points: iconSize, scale: scale); p.shownShadow = sh }
+                p.shadow.isHidden = false
+                p.shadow.frame = restRect(t)
+                p.shadow.opacity = Float(min(1, t.y / 8) * Physics.shadowAlpha * t.appear * iconAlpha)
+            } else {
+                p.shadow.isHidden = true
+            }
+            // the icon
             let r = iconRect(t)
             if let icon = t.icon, t.appear > 0.01 {
-                if t.glow > 0.01 {
-                    // Hovered (its place in the Dock): a soft white glow around the icon, wherever it flies.
-                    NSGraphicsContext.saveGraphicsState()
-                    let sh = NSShadow()
-                    sh.shadowColor = NSColor.white.withAlphaComponent(0.9 * t.glow)
-                    sh.shadowBlurRadius = 18
-                    sh.shadowOffset = .zero
-                    sh.set()
-                    icon.draw(in: r, from: .zero, operation: .sourceOver, fraction: t.appear * iconAlpha)
-                    NSGraphicsContext.restoreGraphicsState()
-                    icon.draw(in: r, from: .zero, operation: .plusLighter, fraction: 0.16 * t.glow * iconAlpha)
+                if p.shownIcon !== icon {
+                    let px = IconsView.pixels(of: icon, points: iconSize, scale: scale)
+                    p.icon.contents = px
+                    p.light.contents = px
+                    p.dim?.mask?.contents = px
+                    p.shownIcon = icon
+                }
+                p.icon.isHidden = false
+                p.icon.zPosition = z
+                p.icon.frame = r
+                p.icon.opacity = Float(t.appear * iconAlpha)
+                if t.glow > 0.01 {                       // hovered: a soft white glow, wherever it flies
+                    p.icon.shadowOpacity = Float(0.9 * t.glow)
+                    p.light.isHidden = false
+                    p.light.zPosition = z + 0.5
+                    p.light.frame = r
+                    p.light.opacity = Float(0.16 * t.glow * iconAlpha)
                 } else {
-                    icon.draw(in: r, from: .zero, operation: .sourceOver, fraction: t.appear * iconAlpha)
+                    if p.icon.shadowOpacity != 0 { p.icon.shadowOpacity = 0 }
+                    p.light.isHidden = true
                 }
-                if t.pressed {                                  // the real Dock darkens a pressed icon
-                    NSColor.black.withAlphaComponent(0.35).setFill()
-                    r.fill(using: .sourceAtop)
+                if t.pressed {                           // the real Dock darkens a pressed icon
+                    let dim: CALayer
+                    if let d = p.dim { dim = d } else {
+                        dim = CALayer()
+                        dim.backgroundColor = NSColor.black.withAlphaComponent(0.35).cgColor
+                        let m = CALayer()
+                        m.contentsGravity = .resize
+                        m.contents = p.icon.contents
+                        dim.mask = m
+                        mainLayer.addSublayer(dim)
+                        p.dim = dim
+                    }
+                    dim.isHidden = false
+                    dim.zPosition = z + 1
+                    dim.frame = r
+                    dim.mask?.frame = dim.bounds
+                } else {
+                    p.dim?.isHidden = true
                 }
+            } else {
+                p.icon.isHidden = true; p.light.isHidden = true; p.dim?.isHidden = true
             }
+            // the dot of a running app
             if t.running {
-                NSColor.white.withAlphaComponent(0.8 * t.appear * iconAlpha).setFill()
-                NSBezierPath(ovalIn: NSRect(x: cell.midX - 2, y: cell.minY + Metrics.dotFromBottom - 2,
-                                            width: 4, height: 4)).fill()
+                p.dot.isHidden = false
+                p.dot.zPosition = z + 2
+                p.dot.opacity = Float(0.8 * t.appear * iconAlpha)
+                p.dot.frame = CGRect(x: cell.midX - 2, y: cell.minY + Metrics.dotFromBottom - 2, width: 4, height: 4)
+            } else {
+                p.dot.isHidden = true
             }
+            // the badge: where and how big the real Dock draws it (found in its picture), else the defaults
+            // scaled to this Dock's size. It rides with the icon.
             if let b = t.badge, !b.isEmpty, t.appear > 0.5, iconAlpha > 0.5 {
-                // Where and how big the real Dock draws it (found in its picture), else the defaults scaled
-                // to this Dock's size. It rides with the icon.
                 let rest = restRect(t).offsetBy(dx: 0, dy: t.y)
                 let d0: CGFloat, cx: CGFloat, cy: CGFloat
                 if let g = Geometry.badge {
@@ -2614,20 +2774,29 @@ class IconsView: NSView {
                     cx = systemIsRTL ? cell.midX - Metrics.badgeCenterDX * k : cell.midX + Metrics.badgeCenterDX * k
                     cy = cell.maxY - Metrics.badgeCenterFromTop * k + t.y
                 }
-                let attrs: [NSAttributedString.Key: Any] = [
-                    .font: NSFont.systemFont(ofSize: d0 * Metrics.badgeFontSize / Metrics.badgeDiameter, weight: .medium),
-                    .foregroundColor: NSColor.white
-                ]
-                let str = b as NSString
-                let ts = str.size(withAttributes: attrs)
-                let d = max(d0, ts.width + d0 * 0.36)
-                let br = NSRect(x: cx - d / 2, y: cy - d0 / 2, width: d, height: d0)
-                NSColor(srgbRed: 1.0, green: 0.27, blue: 0.23, alpha: 1).setFill()
-                NSBezierPath(roundedRect: br, xRadius: d0 / 2, yRadius: d0 / 2).fill()
-                str.draw(at: NSPoint(x: br.midX - ts.width / 2, y: br.midY - ts.height / 2), withAttributes: attrs)
+                let key = b + String(format: "|%.1f", Double(d0))
+                if p.badgeKey != key {
+                    let made = badgeImage(b, d0: d0, scale: scale)
+                    p.badge.contents = made.0
+                    p.badgeSize = made.1
+                    p.badgeKey = key
+                }
+                p.badge.isHidden = false
+                p.badge.zPosition = z + 3
+                p.badge.frame = CGRect(x: cx - p.badgeSize.width / 2, y: cy - p.badgeSize.height / 2,
+                                       width: p.badgeSize.width, height: p.badgeSize.height)
+            } else {
+                p.badge.isHidden = true
             }
         }
-
+        if parts.count != alive.count {
+            for (id, p) in parts where !alive.contains(id) {
+                for l in [p.shadow, p.icon, p.light, p.dot, p.badge, p.line] { l.removeFromSuperlayer() }
+                p.dim?.removeFromSuperlayer()
+                parts[id] = nil
+            }
+        }
+        CATransaction.commit()
     }
 }
 
@@ -3440,6 +3609,9 @@ enum RealIcons {
 
         for t in tiles where !t.isSeparator {
             guard let icon = t.icon else { continue }
+            // (An app handed over from another device keeps its own clean icon: the Dock's picture of it has
+            // the device's white sign on it, which the replica draws itself.)
+            if let b = t.badge, IconsView.deviceSymbol(b) != nil { continue }
             let r = rect(t)
             guard let m = locate(t, icon, r, sizes: [ds]) else { continue }
             let fine = m.0, s0 = m.1, ex = m.2, ey = m.3
@@ -3974,7 +4146,7 @@ final class ReplicaController {
                 // keep it), so the replica lines up with the real Dock exactly, from now on.
                 Geometry.correct(dx: f.dx, dy: f.dy, size: f.size, current: icons.iconSize, cell: cellH)
                 if let s = Geometry.iconSize { icons.iconSize = s }
-                icons.needsDisplay = true
+                icons.render()
             }
         }
         realDockPicture = nil
@@ -4387,6 +4559,14 @@ final class ReplicaController {
     private func loadIcon(_ item: DockItem) -> NSImage? {
         if let p = item.path { return NSWorkspace.shared.icon(forFile: p) }
         if item.subrole == "AXTrashDockItem" { return DockProbe.trashIcon() }
+        // An item with no file of its own (an app handed over from an iPhone, say): the app of that name.
+        if !item.title.isEmpty, item.title != "-" {
+            for dir in ["/Applications", "/System/Applications", NSHomeDirectory() + "/Applications",
+                        "/Applications/Utilities", "/System/Applications/Utilities"] {
+                let p = "\(dir)/\(item.title).app"
+                if FileManager.default.fileExists(atPath: p) { return NSWorkspace.shared.icon(forFile: p) }
+            }
+        }
         return nil
     }
 
@@ -4479,7 +4659,8 @@ final class ReplicaController {
         let top = cellY + cellH + lift + 70                    // + room for the name label
         let width = screen?.frame.width ?? icons.bounds.width
         let height = screen?.frame.height ?? icons.bounds.height
-        icons.setNeedsDisplay(NSRect(x: 0, y: 0, width: width, height: min(height, max(top, lastDrawnTop))))
+        _ = (width, height)
+        icons.render()                       // (layers: nothing is painted, only moved)
         labels.floorY = glassRect.maxY - slide
         // While the Dock slides away, its name goes with it and a little further, off the screen.
         labels.extraDrop = hideDistance > 0 ? slide / hideDistance * 60 : 0
