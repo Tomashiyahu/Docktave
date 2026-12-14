@@ -922,6 +922,8 @@ final class SystemAudioTap {
     private var procID: AudioDeviceIOProcID?
     private let queue = DispatchQueue(label: "docktave.audio", qos: .userInteractive)
     private var analyzer: BeatAnalyzer?
+    /// Leave this app's own sound (the piano) out of what is heard. Set before start().
+    var excludeSelf = false
     private var channels = 2
     private var interleaved = true
     private(set) var running = false
@@ -1009,7 +1011,9 @@ final class SystemAudioTap {
               let outUID = SystemAudioTap.deviceUID(outDev) else { return "No audio output device was found." }
 
         // Our own sound (the keys' piano) is not part of the music: leave this process out.
-        let desc = CATapDescription(stereoGlobalTapButExcludeProcesses: SystemAudioTap.ownProcessObject().map { [$0] } ?? [])
+        // (Only once the piano has been played: until then the tap is the plain one, everything the Mac plays.)
+        let own: [AudioObjectID] = excludeSelf ? (SystemAudioTap.ownProcessObject().map { [$0] } ?? []) : []
+        let desc = CATapDescription(stereoGlobalTapButExcludeProcesses: own)
         desc.uuid = UUID()
         desc.muteBehavior = .unmuted
 
@@ -3358,35 +3362,62 @@ enum RealIcons {
         var badges: [(x: CGFloat, y: CGFloat, d: CGFloat)] = []
         typealias Match = (score: Float, x: Int, y: Int, s: Int, tpl: Calibrator.Pixels)
         // Where (and how big) an icon is in the picture. `sizes`: the size changes to try, in pixels.
+        // This runs while the user waits for the Dock to rise, so it is kept cheap: the search samples a
+        // fixed number of points whatever the icon's size (a big Dock costs no more than a small one), goes
+        // from rough to exact, and nothing is rendered or searched twice.
         var coarse: [ObjectIdentifier: (x: Int, y: Int)] = [:]
+        var rendered: [ObjectIdentifier: [Int: Calibrator.Pixels]] = [:]
+        func template(_ t: DockTile, _ icon: NSImage, _ size: Int) -> Calibrator.Pixels? {
+            let id = ObjectIdentifier(t)
+            if let p = rendered[id]?[size] { return p }
+            guard let p = Calibrator.render(icon, size: size) else { return nil }
+            rendered[id, default: [:]][size] = p
+            return p
+        }
         func locate(_ t: DockTile, _ icon: NSImage, _ r: NSRect, sizes: [Int]) -> (Match, Int, Int, Int)? {
             let s0 = Int((r.width * sx).rounded())
-            guard let tpl0 = Calibrator.render(icon, size: s0) else { return nil }
+            guard let tpl0 = template(t, icon, s0) else { return nil }
             let ex = Int(((r.minX - region.minX) * sx).rounded()), ey = Int(((region.maxY - r.maxY) * sy).rounded())
-            // coarse: where (once per icon)
+            // where (once per icon): rough, then closer, then exact
             var best: (x: Int, y: Int)
             if let c = coarse[ObjectIdentifier(t)] { best = c } else {
+                let st = max(3, s0 / 20)                      // about 20 x 20 samples of the icon
+                let hop = max(2, st / 2)
                 var b: (score: Float, x: Int, y: Int) = (-1, ex, ey)
-                for dy in Swift.stride(from: -Int(40 * sy), through: Int(12 * sy), by: 2) {
-                    for dx in Swift.stride(from: -Int(8 * sx), through: Int(8 * sx), by: 2) {
-                        let sc = Calibrator.score(img, tpl0, ex + dx, ey + dy, stride: 3)
+                for dy in Swift.stride(from: -Int(40 * sy), through: Int(12 * sy), by: hop) {
+                    for dx in Swift.stride(from: -Int(8 * sx), through: Int(8 * sx), by: hop) {
+                        let sc = Calibrator.score(img, tpl0, ex + dx, ey + dy, stride: st)
                         if sc > b.score { b = (sc, ex + dx, ey + dy) }
                     }
+                }
+                if hop > 2 {
+                    let st2 = max(2, st / 2)
+                    let c = b
+                    // (the two passes score with different samples: start the closer pass from its own best)
+                    var b2: (score: Float, x: Int, y: Int) = (-1, c.x, c.y)
+                    for dy in Swift.stride(from: -hop, through: hop, by: 2) {
+                        for dx in Swift.stride(from: -hop, through: hop, by: 2) {
+                            let sc = Calibrator.score(img, tpl0, c.x + dx, c.y + dy, stride: st2)
+                            if sc > b2.score { b2 = (sc, c.x + dx, c.y + dy) }
+                        }
+                    }
+                    b = b2
                 }
                 best = (b.x, b.y)
                 coarse[ObjectIdentifier(t)] = best
             }
-            // fine: exactly where, at each size tried (each centred on the same spot)
+            // exactly where, at each size tried (each centred on the same spot)
             var fine: Match = (-1, best.x, best.y, s0, tpl0)
             for dy in -1...1 { for dx in -1...1 {
                 let sc = Calibrator.score(img, tpl0, best.x + dx, best.y + dy, stride: 1)
                 if sc > fine.score { fine = (sc, best.x + dx, best.y + dy, s0, tpl0) }
             } }
+            coarse[ObjectIdentifier(t)] = (fine.x, fine.y)
             let cx0 = fine.x * 2 + s0, cy0 = fine.y * 2 + s0                // doubled centre
             var out: Match = sizes.contains(0) ? fine : (-1, fine.x, fine.y, s0, tpl0)
             for ds in sizes where ds != 0 {
                 let sz = s0 + ds
-                guard let tp = Calibrator.render(icon, size: sz) else { continue }
+                guard let tp = template(t, icon, sz) else { continue }
                 for dy in -1...1 { for dx in -1...1 {
                     let x0 = (cx0 - sz) / 2 + dx, y0 = (cy0 - sz) / 2 + dy
                     let sc = Calibrator.score(img, tp, x0, y0, stride: 1)
@@ -3395,11 +3426,13 @@ enum RealIcons {
             }
             return (out, s0, ex, ey)
         }
-        // The Dock draws every icon at one size: find it over all of them (the median), then cut every icon
-        // at that size. (Size by size, a flat icon like After Effects' could match a pixel bigger or smaller,
-        // and its picture would come out scaled.)
+        // The Dock draws every icon at one size: find it on a few of them (the median; five, spread along
+        // the Dock, are enough), then cut every icon at that size. (Size by size, a flat icon like After
+        // Effects' could match a pixel bigger or smaller, and its picture would come out scaled.)
+        let candidates = tiles.filter { !$0.isSeparator && $0.icon != nil }
+        let pick = max(1, candidates.count / 5)
         var deltas: [Int] = []
-        for t in tiles where !t.isSeparator {
+        for (i, t) in candidates.enumerated() where i % pick == 0 && deltas.count < 5 {
             guard let icon = t.icon, let m = locate(t, icon, rect(t), sizes: [-2, -1, 0, 1, 2]), m.0.score > 0.6 else { continue }
             deltas.append(m.0.s - m.1)
         }
@@ -3774,7 +3807,8 @@ final class ReplicaController {
            abs(p.glass.minX - now.glass.minX) < 0.5 {
             // An auto-hide Dock reports its final place before its slide has finished on screen.
             if RealDock.autohide {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { done(now) }
+                // (A short wait: a picture taken while it still moves is noticed later, and not used.)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { done(now) }
             } else {
                 done(now)
             }
@@ -3798,7 +3832,9 @@ final class ReplicaController {
         // Open the sound now: setting up the tap takes a moment, better spent while the pictures are taken
         // than at the start of the entry animation. (Its events are only used once the dance begins.)
         audio.onEvent = nil
-        piano.start()                            // first: then the tap can leave our own sound out
+        // (The piano's sound engine starts with the first key played, not here: until then the sound path
+        // is exactly the plain one, as before there was a piano.)
+        audio.excludeSelf = false
         let tap = audio
         audioWork.async { _ = tap.start() }      // (creating the tap can take a while: not on the main thread)
         let proceed = { [weak self] in
@@ -4128,7 +4164,15 @@ final class ReplicaController {
         pointerWatch = t
     }
 
+    private var frameCount = 0, slowFrames = 0
+    private var frameTime: Double = 0
+
     private func teardown() {
+        if frameCount > 60 {
+            Trace.note(String(format: "dance: %.0f s, %.1f frames a second, %d slow frames (%.1f%%)", frameTime,
+                              Double(frameCount) / max(0.001, frameTime), slowFrames, 100 * Double(slowFrames) / Double(frameCount)))
+        }
+        frameCount = 0; slowFrames = 0; frameTime = 0
         keys.stop()
         mouse.stop()
         volumeHold = 0
@@ -4217,6 +4261,7 @@ final class ReplicaController {
         }
         keys.onSound = { [weak self] d in
             guard let self = self else { return }
+            self.wakePiano()
             self.piano.step(d)
             let c = self.piano.color
             self.aura?.colorWave(r: c.0, g: c.1, b: c.2)
@@ -4486,8 +4531,23 @@ final class ReplicaController {
 
     /// A number key: the note sounds now; its icons jump when the note is heard (later on Bluetooth,
     /// like the music's beats).
+    /// The first key of a session: start the piano's engine, and a moment later (once it has sounded, so the
+    /// system knows this app's sound) open the tap again without our own sound in it.
+    private func wakePiano() {
+        guard !piano.ready else { return }
+        piano.start()
+        let tap = audio
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self = self, self.phase == .active, self.piano.ready, !tap.excludeSelf else { return }
+            self.audioWork.sync { tap.stop() }
+            tap.excludeSelf = true
+            self.audioWork.async { _ = tap.start() }
+        }
+    }
+
     private func played(_ key: Int, down: Bool) {
         guard key >= 0, key < 10 else { return }
+        if down { wakePiano() }
         if recording { recorded.append((t: CACurrentMediaTime() - recordStart, key: key, down: down)) }
         if down {
             if let old = soundingNote[key] { piano.noteOff(old) }
@@ -4762,6 +4822,11 @@ final class ReplicaController {
         let now = link.timestamp
         var dt = now - lastFrame
         lastFrame = now
+        if phase == .active, dt > 0, dt < 1 {             // how smoothly the dance ran (written to the log at the end)
+            frameCount += 1
+            frameTime += dt
+            if dt > 0.025 { slowFrames += 1 }
+        }
         if dt <= 0 || dt > 0.1 { dt = 1.0 / 60.0 }
 
         animateLayout(dt: dt)
