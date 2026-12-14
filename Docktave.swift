@@ -7170,17 +7170,17 @@ final class HowToAnimation: NSView {
         if rowAlpha > 0.01 {
             // The keys, as a list under the number keys: one line each, its keys and then what they do, the
             // captions all starting on one line (easy to run the eye down), set larger than before. First the
-            // looper and the listening, then, after a small gap, the sound. The list sits in the middle.
+            // sound, then, after a small gap, the looper and the listening. The list sits in the middle.
             typealias Row = (keys: [(String, CGFloat)], text: String)
             let groups: [[Row]] = [
-                [([("R", 11), ("1\u{2013}0", 19)], "record a loop"),
-                 ([("R", 11)], "end recording"),
-                 ([("R", 11)], "hold: clear loops"),
-                 ([("\u{232B}", 11)], "pause listening")],
                 [([("+", 11), ("\u{2212}", 11)], "volume"),
                  ([("[", 11), ("]", 11)], "sound"),
                  ([("O", 11), ("P", 11)], "instrument"),
-                 ([("\\", 11)], "hold: hear the change")]]
+                 ([("\\", 11)], "hold: hear the change")],
+                [([("R", 11), ("1\u{2013}0", 19)], "record a loop"),
+                 ([("R", 11)], "end recording"),
+                 ([("R", 11)], "hold: clear loops"),
+                 ([("\u{232B}", 11)], "pause listening")]]
             captionScale = 1.24                                        // (7.2 against the old 5.8)
             let keysRoom: CGFloat = 11 + 2 + 19 + 5                    // the widest set of keys, and a gap
             let widest = groups.joined().map { captionWidth($0.text) * captionScale }.max() ?? 0
