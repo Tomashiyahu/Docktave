@@ -6668,7 +6668,7 @@ final class HowToAnimation: NSView {
     private var start = CACurrentMediaTime()
     static let period = 5.2
     static let calm = 4.3                            // a moment of the loop when all is at rest
-    static let fullHeight: CGFloat = 300             // (a 150 x 222 box at 1.3, and the separator)
+    static let fullHeight: CGFloat = 310             // (a 150 x 230 box at 1.3, and the separator)
     static let separatorRoom: CGFloat = 11           // its own separator line on top (no separate item: no jump)
     private var unfoldFrom: CGFloat = 0, unfoldTo: CGFloat = 0, unfoldStart: Double = 0
     private var unfoldDone: (() -> Void)?
@@ -6764,13 +6764,13 @@ final class HowToAnimation: NSView {
     private var drawnWidth: CGFloat = 200            // the width the menu gives the view (it stretches it)
     /// The box's scale: fitted to the full (piano) height, and the same in both heights.
     private var boxScale: CGFloat {
-        min(drawnWidth / 150, (HowToAnimation.fullHeight - HowToAnimation.separatorRoom) / 222)
+        min(drawnWidth / 150, (HowToAnimation.fullHeight - HowToAnimation.separatorRoom) / 230)
     }
-    /// The loop alone ends a little under the hand (box y −21 of −136); the piano scene needs the whole box.
+    /// The loop alone ends a little under the hand (box y −21 of −144); the piano scene needs the whole box.
     private var compactHeight: CGFloat {
         let s = boxScale
         let fh = HowToAnimation.fullHeight - HowToAnimation.separatorRoom
-        return HowToAnimation.fullHeight - max(0, (fh - 222 * s) / 2) - 115 * s
+        return HowToAnimation.fullHeight - max(0, (fh - 230 * s) / 2) - 123 * s
     }
     private var layoutHeight: CGFloat {
         let e = pianoOpen * pianoOpen * (3 - 2 * pianoOpen)
@@ -6991,15 +6991,15 @@ final class HowToAnimation: NSView {
         let top = bounds.height
         NSColor.separatorColor.withAlphaComponent(reveal).setFill()
         NSRect(x: 10, y: top - HowToAnimation.separatorRoom / 2 - 0.5, width: bounds.width - 20, height: 1).fill()
-        // A 150 x 222 box (y from -136 to 86: just room above the highest hop, and below the keys room for the
+        // A 150 x 230 box (y from -144 to 86: just room above the highest hop, and below the keys room for the
         // piano button in the corner), fitted under it and revealed from the top.
         drawnWidth = bounds.width
         let full = NSSize(width: bounds.width, height: HowToAnimation.fullHeight - HowToAnimation.separatorRoom)
         let s = boxScale
         let box = NSAffineTransform()
-        box.translateX(by: (full.width - 150 * s) / 2, yBy: top - HowToAnimation.separatorRoom - full.height + (full.height - 222 * s) / 2)
+        box.translateX(by: (full.width - 150 * s) / 2, yBy: top - HowToAnimation.separatorRoom - full.height + (full.height - 230 * s) / 2)
         box.scale(by: s)
-        box.translateX(by: 0, yBy: 136)
+        box.translateX(by: 0, yBy: 144)
         let ink = NSColor.labelColor.withAlphaComponent(0.85 * reveal)
         let lw: CGFloat = 1.3
         func boxed(_ p: NSBezierPath) -> NSBezierPath { p.transform(using: box as AffineTransform); return p }
@@ -7179,14 +7179,15 @@ final class HowToAnimation: NSView {
                  ([("\\", 11)], "hold: hear the change")],
                 [([("R", 11), ("1\u{2013}0", 19)], "record a loop"),
                  ([("R", 11)], "end recording"),
-                 ([("R", 11)], "hold: clear loops"),
-                 ([("\u{232B}", 11)], "pause listening")]]
+                 ([("R", 11)], "hold: clear loops")],
+                [([("\u{232B}", 11)], "pause content impact")]]
             captionScale = 1.24                                        // (7.2 against the old 5.8)
             let keysRoom: CGFloat = 11 + 2 + 19 + 5                    // the widest set of keys, and a gap
             let widest = groups.joined().map { captionWidth($0.text) * captionScale }.max() ?? 0
             let x = max(8, (150 - keysRoom - widest) / 2)
             var y: CGFloat = 2
-            for group in groups {
+            for (gi, group) in groups.enumerated() {
+                if gi == 2 { y -= 6 }                                  // the last one is of another kind: further apart
                 for row in group {
                     var kx = x
                     for (label, w) in row.keys {
